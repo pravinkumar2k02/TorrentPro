@@ -4,6 +4,25 @@
 
 ---
 
+## What's New in v1.2.0
+
+### Crash fixes
+- **Closed about 30 seconds after an action:** tapping *Resume All* with an empty list, or adding a torrent that could not be read, started the download service without a notification, and Android stopped the app.
+- **Closed after hours in the background (Android 15+):** Android limits this kind of background work to about 6 hours a day. Downloads now pause and a notification explains why.
+- **Closed when opening a very large file:** picking a movie instead of a `.torrent` file ran out of memory. Files over 20 MB are now rejected.
+- **Preventive hardening:** the video buffer is capped to fit the app's memory, torrent engine access is thread-safe, status polling runs off the UI thread, and the player no longer replaces the app-wide crash handler.
+
+### Android 15+ and all screen sizes
+- Built for Android 16 (API 36). Android 8.0 or newer is required.
+- Layouts adapt to small phones, large system fonts, landscape, tablets and foldables.
+- Dialogs scroll, buttons wrap, and the video controls rearrange on narrow screens.
+
+### Other fixes
+- The Completed list is now kept after restarting the app, and removing an entry updates the list.
+- Magnet links with upper-case hashes are now tracked correctly.
+- *Delete files* only removes data inside the torrent's own download folder.
+- The playback speed list is readable.
+
 ## What's New in v1.1.0
 
 ### 1. Robust Video Streaming & Player Controls
@@ -42,5 +61,5 @@
 
 ## APK Location
 
-* [TorrentPro.apk](file:///c:/Users/p.k.palanisamy/OneDrive%20-%20Accenture/study/practice/VibeCoding-PrototypeApp/TorrentPro.apk) (Signed Release APK)
-* Also available on GitHub: [https://github.com/pravinkumar2k02/TorrentPro](https://github.com/pravinkumar2k02/TorrentPro)
+* Download `TorrentPro.apk` from [GitHub Releases](https://github.com/pravinkumar2k02/TorrentPro/releases/latest).
+* A copy is also kept in the repository root: [TorrentPro.apk](TorrentPro.apk).

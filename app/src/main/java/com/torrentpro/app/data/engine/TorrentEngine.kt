@@ -2,6 +2,7 @@ package com.torrentpro.app.data.engine
 
 import android.content.Context
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.util.Log
 import com.torrentpro.app.data.model.AppSettings
@@ -46,18 +47,32 @@ class TorrentEngine(private val context: Context) {
     private val torrentItemMap = ConcurrentHashMap<String, TorrentItem>()
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    // The UI, the libtorrent alert thread and the status loop all touch torrent handles.
+    // Everything that reads or changes a handle or the lists holds this lock, so a torrent
+    // cannot be removed while another thread is still using its native handle.
+    private val lock = Any()
+
+    // libtorrent calls block until its network thread answers, so poll away from the UI thread.
+    private val statusThread = HandlerThread("torrent-status").apply { start() }
+    private val statusHandler = Handler(statusThread.looper)
+
     private var appSettings = AppSettings(
         downloadDirectory = StorageHelper.getDefaultDownloadDir()
     )
 
     private val loopRunnable = object : Runnable {
         override fun run() {
-            updateTorrentStatuses()
-            mainHandler.postDelayed(this, 1000)
+            try {
+                updateTorrentStatuses()
+            } catch (e: Exception) {
+                Log.e(TAG, "Status update failed", e)
+            }
+            statusHandler.postDelayed(this, 1000)
         }
     }
 
     var onTorrentFinishedListener: ((TorrentItem) -> Unit)? = null
+    var onCompletionNotification: ((TorrentItem) -> Unit)? = null
     var onActiveTorrentsChangedListener: ((List<TorrentItem>) -> Unit)? = null
 
     fun ensureStreamServerRunning() {
@@ -68,12 +83,12 @@ class TorrentEngine(private val context: Context) {
         }
     }
 
-    fun updateSettings(newSettings: AppSettings) {
+    fun updateSettings(newSettings: AppSettings) = synchronized(lock) {
         this.appSettings = newSettings
         applySettingsPack()
     }
 
-    fun start() {
+    fun start(): Unit = synchronized(lock) {
         if (sessionManager.isRunning) return
 
         val params = SessionParams()
@@ -106,10 +121,7 @@ class TorrentEngine(private val context: Context) {
                         val finishedAlert = alert as? TorrentFinishedAlert
                         val handle = finishedAlert?.handle()
                         if (handle != null && handle.isValid) {
-                            val st = handle.status()
-                            if (st.totalWanted() > 0 && st.totalDone() >= st.totalWanted()) {
-                                handleTorrentFinished(handle)
-                            }
+                            handleTorrentFinished(handle.infoHash().toHex())
                         }
                     }
                     AlertType.METADATA_RECEIVED -> {
@@ -126,12 +138,12 @@ class TorrentEngine(private val context: Context) {
 
         sessionManager.start(params)
         streamServer.start()
-        mainHandler.post(loopRunnable)
+        statusHandler.post(loopRunnable)
         Log.i(TAG, "TorrentEngine started on port ${appSettings.listenPort}")
     }
 
-    fun stop() {
-        mainHandler.removeCallbacks(loopRunnable)
+    fun stop(): Unit = synchronized(lock) {
+        statusHandler.removeCallbacks(loopRunnable)
         streamServer.stop()
         if (sessionManager.isRunning) {
             // Save resume data and flush cache before shutting down
@@ -167,7 +179,7 @@ class TorrentEngine(private val context: Context) {
         sessionManager.applySettings(pack)
     }
 
-    fun downloadMagnet(magnetUri: String, destinationPath: String? = null): String? {
+    fun downloadMagnet(magnetUri: String, destinationPath: String? = null): String? = synchronized(lock) {
         if (!sessionManager.isRunning) start()
         val dest = destinationPath ?: appSettings.downloadDirectory
         val saveDir = File(dest)
@@ -206,18 +218,20 @@ class TorrentEngine(private val context: Context) {
         savePath: String,
         displayDestination: String,
         isSequential: Boolean
-    ) {
+    ): Unit = synchronized(lock) {
         if (!sessionManager.isRunning) start()
         val saveDir = File(savePath)
         if (!saveDir.exists()) saveDir.mkdirs()
+        // Older versions could save an upper-case hash, which never matched libtorrent's alerts
+        val key = infoHash.lowercase()
 
         try {
             val flags = torrent_flags_t()
             sessionManager.download(magnetUri, saveDir, flags)
 
             val item = TorrentItem(
-                id = infoHash,
-                infoHash = infoHash,
+                id = key,
+                infoHash = key,
                 name = name,
                 savePath = savePath,
                 displayDestination = displayDestination,
@@ -225,14 +239,14 @@ class TorrentEngine(private val context: Context) {
                 isSequential = isSequential,
                 magnetUri = magnetUri
             )
-            torrentItemMap[infoHash] = item
+            torrentItemMap[key] = item
             syncLists()
         } catch (e: Exception) {
             Log.e(TAG, "Failed to restore active magnet: $infoHash", e)
         }
     }
 
-    fun downloadTorrentFile(torrentFileBytes: ByteArray, destinationPath: String? = null): String? {
+    fun downloadTorrentFile(torrentFileBytes: ByteArray, destinationPath: String? = null): String? = synchronized(lock) {
         if (!sessionManager.isRunning) start()
         val dest = destinationPath ?: appSettings.downloadDirectory
         val saveDir = File(dest)
@@ -284,14 +298,16 @@ class TorrentEngine(private val context: Context) {
         }
     }
 
-    fun pauseTorrent(infoHash: String) {
+    fun pauseTorrent(infoHash: String): Unit = synchronized(lock) {
         val handle = safeFindHandle(infoHash)
         if (handle != null) {
-            handle.pause()
             try {
+                handle.pause()
                 // Flush disk cache to release active file locks for external file managers
                 handle.saveResumeData(TorrentHandle.FLUSH_DISK_CACHE)
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                Log.w(TAG, "Pause failed for $infoHash", e)
+            }
         }
         torrentItemMap[infoHash]?.let {
             torrentItemMap[infoHash] = it.copy(isPaused = true, stateString = "Paused")
@@ -299,7 +315,7 @@ class TorrentEngine(private val context: Context) {
         }
     }
 
-    fun resumeTorrent(infoHash: String) {
+    fun resumeTorrent(infoHash: String): Unit = synchronized(lock) {
         val item = torrentItemMap[infoHash]
         // Verify target directory still exists before resuming
         if (item != null) {
@@ -308,21 +324,26 @@ class TorrentEngine(private val context: Context) {
                 dir.mkdirs()
             }
         }
-        val handle = safeFindHandle(infoHash)
-        handle?.resume()
+        try {
+            safeFindHandle(infoHash)?.resume()
+        } catch (e: Exception) {
+            Log.w(TAG, "Resume failed for $infoHash", e)
+        }
         torrentItemMap[infoHash]?.let {
             torrentItemMap[infoHash] = it.copy(isPaused = false, fileMissing = false, stateString = "Downloading")
             syncLists()
         }
     }
 
-    fun pauseAll() {
+    fun pauseAll(): Unit = synchronized(lock) {
         for (infoHash in torrentItemMap.keys.toList()) {
             safeFindHandle(infoHash)?.let { handle ->
-                handle.pause()
                 try {
+                    handle.pause()
                     handle.saveResumeData(TorrentHandle.FLUSH_DISK_CACHE)
-                } catch (_: Exception) {}
+                } catch (e: Exception) {
+                    Log.w(TAG, "Pause failed for $infoHash", e)
+                }
             }
         }
         for ((k, v) in torrentItemMap) {
@@ -333,9 +354,13 @@ class TorrentEngine(private val context: Context) {
         syncLists()
     }
 
-    fun resumeAll() {
+    fun resumeAll(): Unit = synchronized(lock) {
         for (infoHash in torrentItemMap.keys.toList()) {
-            safeFindHandle(infoHash)?.resume()
+            try {
+                safeFindHandle(infoHash)?.resume()
+            } catch (e: Exception) {
+                Log.w(TAG, "Resume failed for $infoHash", e)
+            }
         }
         for ((k, v) in torrentItemMap) {
             if (!v.isFinished) {
@@ -345,7 +370,7 @@ class TorrentEngine(private val context: Context) {
         syncLists()
     }
 
-    fun removeTorrent(infoHash: String, deleteFiles: Boolean = false) {
+    fun removeTorrent(infoHash: String, deleteFiles: Boolean = false): Unit = synchronized(lock) {
         val handle = safeFindHandle(infoHash)
         if (handle != null) {
             try {
@@ -359,16 +384,20 @@ class TorrentEngine(private val context: Context) {
 
         val item = torrentItemMap.remove(infoHash)
         if (deleteFiles && item != null) {
-            try {
-                val dir = File(item.savePath)
-                val target = File(dir, item.name)
-                if (target.exists()) target.deleteRecursively()
-            } catch (_: Exception) {}
+            StorageHelper.deleteInside(item.savePath, item.name)
         }
         syncLists()
     }
 
-    fun setSequentialDownload(infoHash: String, enable: Boolean) {
+    fun restoreCompleted(items: List<TorrentItem>): Unit = synchronized(lock) {
+        _completedTorrents.value = (_completedTorrents.value + items).distinctBy { it.infoHash }
+    }
+
+    fun removeCompleted(infoHash: String): Unit = synchronized(lock) {
+        _completedTorrents.value = _completedTorrents.value.filterNot { it.infoHash == infoHash }
+    }
+
+    fun setSequentialDownload(infoHash: String, enable: Boolean): Unit = synchronized(lock) {
         val handle = safeFindHandle(infoHash)
         if (handle != null) {
             try {
@@ -387,34 +416,39 @@ class TorrentEngine(private val context: Context) {
 
     fun prioritizeForStreaming(infoHash: String) {
         backgroundExecutor.execute {
-            val handle = safeFindHandle(infoHash) ?: return@execute
-            if (!handle.isValid) return@execute
-            try {
-                handle.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
-
-                val ti = handle.torrentFile() ?: return@execute
-                val numPieces = ti.numPieces()
-                if (numPieces > 0) {
-                    val firstCount = minOf(15, numPieces)
-                    for (i in 0 until firstCount) {
-                        if (handle.isValid) {
-                            handle.piecePriority(i, Priority.TOP_PRIORITY)
-                        }
-                    }
-                    val lastStart = maxOf(0, numPieces - 6)
-                    for (i in lastStart until numPieces) {
-                        if (handle.isValid) {
-                            handle.piecePriority(i, Priority.TOP_PRIORITY)
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Error prioritizing video pieces", e)
-            }
+            synchronized(lock) { prioritizeLocked(infoHash) }
         }
     }
 
-    private fun handleMetadataReceived(handle: TorrentHandle) {
+    private fun prioritizeLocked(infoHash: String) {
+        if (!torrentItemMap.containsKey(infoHash)) return
+        val handle = safeFindHandle(infoHash) ?: return
+        if (!handle.isValid) return
+        try {
+            handle.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
+
+            val ti = handle.torrentFile() ?: return
+            val numPieces = ti.numPieces()
+            if (numPieces > 0) {
+                val firstCount = minOf(15, numPieces)
+                for (i in 0 until firstCount) {
+                    if (handle.isValid) {
+                        handle.piecePriority(i, Priority.TOP_PRIORITY)
+                    }
+                }
+                val lastStart = maxOf(0, numPieces - 6)
+                for (i in lastStart until numPieces) {
+                    if (handle.isValid) {
+                        handle.piecePriority(i, Priority.TOP_PRIORITY)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error prioritizing video pieces", e)
+        }
+    }
+
+    private fun handleMetadataReceived(handle: TorrentHandle): Unit = synchronized(lock) {
         val ti = handle.torrentFile() ?: return
         val infoHash = handle.infoHash().toHex()
         val existing = torrentItemMap[infoHash] ?: return
@@ -448,11 +482,15 @@ class TorrentEngine(private val context: Context) {
         syncLists()
     }
 
-    private fun handleTorrentFinished(handle: TorrentHandle) {
-        val infoHash = handle.infoHash().toHex()
+    private fun handleTorrentFinished(infoHash: String): Unit = synchronized(lock) {
+        // Both the alert thread and the status loop report completion; only handle it once.
+        // A torrent that is no longer listed has been removed, so its handle must not be used.
+        val existing = torrentItemMap[infoHash] ?: return
+        if (existing.isFinished) return
+        val handle = safeFindHandle(infoHash) ?: return
+        if (!handle.isValid) return
         Log.i(TAG, "Torrent finished: $infoHash")
 
-        val existing = torrentItemMap[infoHash] ?: return
         val st = handle.status()
         // Guard against false alerts before metadata is fetched or before all bytes are downloaded
         if (st.totalWanted() <= 0 || st.totalDone() < st.totalWanted()) {
@@ -496,11 +534,12 @@ class TorrentEngine(private val context: Context) {
             _completedTorrents.value = currentCompleted
         }
 
-        syncLists()
         onTorrentFinishedListener?.invoke(finishedItem)
+        onCompletionNotification?.invoke(finishedItem)
+        syncLists()
     }
 
-    private fun updateTorrentStatuses() {
+    private fun updateTorrentStatuses(): Unit = synchronized(lock) {
         if (!sessionManager.isRunning) return
 
         var updated = false
@@ -520,7 +559,7 @@ class TorrentEngine(private val context: Context) {
             val isFinished = totalBytes > 0 && doneBytes >= totalBytes &&
                     (status.isFinished || status.state() == TorrentStatus.State.FINISHED || status.state() == TorrentStatus.State.SEEDING)
             if (isFinished && !existing.isFinished) {
-                handleTorrentFinished(handle)
+                handleTorrentFinished(infoHash)
                 updated = true
                 continue
             }
@@ -575,9 +614,11 @@ class TorrentEngine(private val context: Context) {
                 }
             }
 
+            // Read the metadata once: a second call can return null after the first succeeded
+            val metadataName = if (existing.name == "Fetching metadata...") handle.torrentFile()?.name() else null
+
             torrentItemMap[infoHash] = existing.copy(
-                name = if (existing.name == "Fetching metadata..." && handle.torrentFile() != null)
-                    handle.torrentFile()!!.name() else existing.name,
+                name = metadataName ?: existing.name,
                 progress = progress,
                 downloadedBytes = doneBytes,
                 totalBytes = if (totalBytes > 0) totalBytes else existing.totalBytes,
@@ -642,7 +683,8 @@ class TorrentEngine(private val context: Context) {
         val sub = magnet.substring(idx + prefix.length)
         val end = sub.indexOf('&')
         val raw = if (end != -1) sub.substring(0, end) else sub
-        return if (raw.length == 40 && raw.all { it in "0123456789abcdefABCDEF" }) raw else null
+        // libtorrent reports hashes in lower case, so the list has to use the same form
+        return if (raw.length == 40 && raw.all { it in "0123456789abcdefABCDEF" }) raw.lowercase() else null
     }
 
     private fun extractNameFromMagnet(magnet: String): String? {

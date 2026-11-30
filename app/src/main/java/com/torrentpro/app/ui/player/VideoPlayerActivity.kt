@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
@@ -18,7 +19,9 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -68,14 +71,8 @@ class VideoPlayerActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         originalBrightness = window.attributes.screenBrightness
-
-        Thread.setDefaultUncaughtExceptionHandler { _, throwable ->
-            android.util.Log.e("VideoPlayerActivity", "Uncaught video player error", throwable)
-            runOnUiThread {
-                Toast.makeText(applicationContext, "Video stream error: ${throwable.localizedMessage ?: "Playback failed"}", Toast.LENGTH_SHORT).show()
-                finish()
-            }
-        }
+        // Resume where playback was if Android recreates the screen, e.g. when a foldable opens
+        lastSavedPositionMs = savedInstanceState?.getLong(STATE_POSITION) ?: 0L
 
         val videoUrl = intent.getStringExtra(EXTRA_VIDEO_URL) ?: ""
         val videoTitle = intent.getStringExtra(EXTRA_VIDEO_TITLE) ?: "Video Player"
@@ -95,7 +92,7 @@ class VideoPlayerActivity : ComponentActivity() {
         registerNoisyAudioReceiver()
 
         setContent {
-            MaterialTheme {
+            MaterialTheme(colorScheme = darkColorScheme()) {
                 VideoPlayerScreen(
                     videoTitle = videoTitle,
                     videoUrl = videoUrl,
@@ -138,11 +135,18 @@ class VideoPlayerActivity : ComponentActivity() {
     }
 
     private fun toggleOrientation() {
-        requestedOrientation = if (requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE) {
-            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        // Based on what is on screen now. Android 16+ ignores this request on tablets and foldables.
+        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        requestedOrientation = if (isLandscape) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
         } else {
-            ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putLong(STATE_POSITION, exoPlayer?.currentPosition ?: lastSavedPositionMs)
     }
 
     private fun openInExternalPlayer(url: String) {
@@ -188,6 +192,7 @@ class VideoPlayerActivity : ComponentActivity() {
     }
 
     @OptIn(UnstableApi::class)
+    @kotlin.OptIn(ExperimentalLayoutApi::class)
     @Composable
     private fun VideoPlayerScreen(
         videoTitle: String,
@@ -224,6 +229,11 @@ class VideoPlayerActivity : ComponentActivity() {
         var availableTracks by remember { mutableStateOf<Tracks?>(null) }
 
         val player = remember {
+            // ExoPlayer buffers on the app's limited Java heap. Without a size cap, high-bitrate
+            // video (4K, remuxes) can fill it and crash the app with OutOfMemoryError.
+            val bufferBudgetBytes = (Runtime.getRuntime().maxMemory() / 4)
+                .coerceIn(32L * 1024 * 1024, 128L * 1024 * 1024)
+                .toInt()
             val loadControl = DefaultLoadControl.Builder()
                 .setBufferDurationsMs(
                     25000, // minBufferMs (must be >= bufferForPlaybackAfterRebufferMs)
@@ -231,7 +241,8 @@ class VideoPlayerActivity : ComponentActivity() {
                     1500,  // bufferForPlaybackMs (low latency start)
                     3000   // bufferForPlaybackAfterRebufferMs (fast rebuffer recovery)
                 )
-                .setPrioritizeTimeOverSizeThresholds(true)
+                .setTargetBufferBytes(bufferBudgetBytes)
+                .setPrioritizeTimeOverSizeThresholds(false)
                 .build()
 
             val audioAttributes = AudioAttributes.Builder()
@@ -496,7 +507,9 @@ class VideoPlayerActivity : ComponentActivity() {
                         .padding(24.dp)
                 ) {
                     Column(
-                        modifier = Modifier.padding(20.dp),
+                        modifier = Modifier
+                            .verticalScroll(rememberScrollState())
+                            .padding(20.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = Color(0xFFFF5370), modifier = Modifier.size(40.dp))
@@ -508,7 +521,7 @@ class VideoPlayerActivity : ComponentActivity() {
                             textAlign = androidx.compose.ui.text.style.TextAlign.Center
                         )
                         Spacer(modifier = Modifier.height(16.dp))
-                        Row {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally)) {
                             Button(onClick = {
                                 errorMessage = null
                                 player.prepare()
@@ -516,7 +529,6 @@ class VideoPlayerActivity : ComponentActivity() {
                             }) {
                                 Text("Retry")
                             }
-                            Spacer(modifier = Modifier.width(12.dp))
                             OutlinedButton(onClick = onOpenExternal) {
                                 Text("Try VLC / External")
                             }
@@ -532,35 +544,33 @@ class VideoPlayerActivity : ComponentActivity() {
                 exit = fadeOut(animationSpec = tween(200)),
                 modifier = Modifier.fillMaxSize()
             ) {
-                Box(
+                BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxSize()
                         .background(Color.Black.copy(alpha = 0.5f))
                 ) {
+                    // Narrow screens give the title and the seek bar rows of their own
+                    val compact = maxWidth < 480.dp
                     // Top App Bar Controls
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .statusBarsPadding()
-                            .padding(horizontal = 8.dp, vertical = 6.dp)
-                            .align(Alignment.TopCenter),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        IconButton(onClick = onBack) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White)
+                    val titleRow: @Composable (Modifier) -> Unit = { rowModifier ->
+                        Row(modifier = rowModifier, verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = onBack) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White)
+                            }
+
+                            Text(
+                                text = videoTitle,
+                                color = Color.White,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(horizontal = 8.dp)
+                            )
                         }
-
-                        Text(
-                            text = videoTitle,
-                            color = Color.White,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(horizontal = 8.dp)
-                        )
-
+                    }
+                    val actionButtons: @Composable () -> Unit = {
                         // Audio Track Selector
                         IconButton(onClick = { showAudioDialog = true }) {
                             Icon(Icons.Default.Audiotrack, contentDescription = "Audio Tracks", tint = Color.White)
@@ -579,6 +589,27 @@ class VideoPlayerActivity : ComponentActivity() {
                         // External Player
                         IconButton(onClick = onOpenExternal) {
                             Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "External Player", tint = Color.Cyan)
+                        }
+                    }
+                    val topModifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .windowInsetsPadding(
+                            WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                        )
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+
+                    if (compact) {
+                        Column(modifier = topModifier) {
+                            titleRow(Modifier.fillMaxWidth())
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                actionButtons()
+                            }
+                        }
+                    } else {
+                        Row(modifier = topModifier, verticalAlignment = Alignment.CenterVertically) {
+                            titleRow(Modifier.weight(1f))
+                            actionButtons()
                         }
                     }
 
@@ -633,58 +664,72 @@ class VideoPlayerActivity : ComponentActivity() {
                     }
 
                     // Bottom Seekbar & Time Row
+                    val timeText: @Composable (String) -> Unit = { value ->
+                        Text(
+                            text = value,
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+                        )
+                    }
+                    val seekBar: @Composable (Modifier) -> Unit = { sliderModifier ->
+                        val safeDuration = maxOf(1f, totalDurationMs.toFloat())
+                        val safePosition = currentPositionMs.toFloat().coerceIn(0f, safeDuration)
+                        Slider(
+                            value = safePosition,
+                            onValueChange = { newPos ->
+                                currentPositionMs = newPos.toLong()
+                                player.seekTo(currentPositionMs)
+                            },
+                            valueRange = 0f..safeDuration,
+                            modifier = sliderModifier,
+                            colors = SliderDefaults.colors(
+                                thumbColor = Color.Cyan,
+                                activeTrackColor = Color.Cyan,
+                                inactiveTrackColor = Color.White.copy(alpha = 0.3f)
+                            )
+                        )
+                    }
+                    val rotateButton: @Composable () -> Unit = {
+                        IconButton(onClick = onToggleOrientation, modifier = Modifier.size(40.dp)) {
+                            Icon(Icons.Default.ScreenRotation, contentDescription = "Rotate", tint = Color.White)
+                        }
+                    }
+
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .align(Alignment.BottomCenter)
-                            .navigationBarsPadding()
+                            .windowInsetsPadding(
+                                WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+                            )
                             .padding(horizontal = 16.dp, vertical = 10.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = formatDuration(currentPositionMs),
-                                color = Color.White,
-                                fontSize = 12.sp,
-                                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
-                            )
-
-                            val safeDuration = maxOf(1f, totalDurationMs.toFloat())
-                            val safePosition = currentPositionMs.toFloat().coerceIn(0f, safeDuration)
-                            Slider(
-                                value = safePosition,
-                                onValueChange = { newPos ->
-                                    currentPositionMs = newPos.toLong()
-                                    player.seekTo(currentPositionMs)
-                                },
-                                valueRange = 0f..safeDuration,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(horizontal = 12.dp),
-                                colors = SliderDefaults.colors(
-                                    thumbColor = Color.Cyan,
-                                    activeTrackColor = Color.Cyan,
-                                    inactiveTrackColor = Color.White.copy(alpha = 0.3f)
-                                )
-                            )
-
-                            Text(
-                                text = formatDuration(totalDurationMs),
-                                color = Color.White,
-                                fontSize = 12.sp,
-                                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
-                            )
-
-                            Spacer(modifier = Modifier.width(8.dp))
-
-                            IconButton(
-                                onClick = onToggleOrientation,
-                                modifier = Modifier.size(32.dp)
+                        if (compact) {
+                            seekBar(Modifier.fillMaxWidth())
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(Icons.Default.ScreenRotation, contentDescription = "Rotate", tint = Color.White)
+                                timeText("${formatDuration(currentPositionMs)} / ${formatDuration(totalDurationMs)}")
+                                Spacer(modifier = Modifier.weight(1f))
+                                rotateButton()
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                timeText(formatDuration(currentPositionMs))
+                                seekBar(
+                                    Modifier
+                                        .weight(1f)
+                                        .padding(horizontal = 12.dp)
+                                )
+                                timeText(formatDuration(totalDurationMs))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                rotateButton()
                             }
                         }
                     }
@@ -710,7 +755,7 @@ class VideoPlayerActivity : ComponentActivity() {
                 onDismissRequest = { showSubtitleDialog = false },
                 title = { Text("Select Subtitles", fontWeight = FontWeight.Bold) },
                 text = {
-                    Column {
+                    Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                         TextButton(
                             onClick = {
                                 player.trackSelectionParameters = player.trackSelectionParameters
@@ -773,7 +818,7 @@ class VideoPlayerActivity : ComponentActivity() {
                 onDismissRequest = { showAudioDialog = false },
                 title = { Text("Select Audio Track", fontWeight = FontWeight.Bold) },
                 text = {
-                    Column {
+                    Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                         if (audioTracks.isEmpty()) {
                             Text("No alternate audio tracks available", color = Color.Gray, modifier = Modifier.padding(12.dp))
                         } else {
@@ -810,7 +855,7 @@ class VideoPlayerActivity : ComponentActivity() {
                 onDismissRequest = { showSpeedDialog = false },
                 title = { Text("Playback Speed", fontWeight = FontWeight.Bold) },
                 text = {
-                    Column {
+                    Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                         speeds.forEach { speed ->
                             TextButton(
                                 onClick = {
@@ -853,5 +898,6 @@ class VideoPlayerActivity : ComponentActivity() {
         const val EXTRA_VIDEO_URL = "extra_video_url"
         const val EXTRA_VIDEO_TITLE = "extra_video_title"
         const val EXTRA_INFO_HASH = "extra_info_hash"
+        private const val STATE_POSITION = "state_position_ms"
     }
 }

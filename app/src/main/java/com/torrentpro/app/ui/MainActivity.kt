@@ -10,15 +10,19 @@ import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridScope
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,10 +37,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -57,15 +64,24 @@ val AccentRed = Color(0xFFFF5370)
 val AccentYellow = Color(0xFFFFD166)
 val TextDim = Color(0xFF8E95AA)
 
+private const val INVALID_MAGNET = "Could not add that magnet link"
+private const val INVALID_TORRENT = "That is not a valid .torrent file"
+
 class MainActivity : ComponentActivity() {
 
     private val viewModel: TorrentViewModel by viewModels()
     private var lastStreamLaunchTime = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // The app is always dark, so ask for light system bar icons on every Android version
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
         super.onCreate(savedInstanceState)
         requestNotificationPermission()
-        handleIncomingIntent(intent)
+        // When the screen is merely recreated, the launching link has already been handled
+        if (savedInstanceState == null) handleIncomingIntent(intent)
 
         setContent {
             MaterialTheme(
@@ -104,14 +120,14 @@ class MainActivity : ComponentActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         val data = intent?.data ?: return
         if (data.scheme == "magnet") {
-            viewModel.addMagnet(data.toString())
-            Toast.makeText(this, "Magnet added from link", Toast.LENGTH_SHORT).show()
+            val added = viewModel.addMagnet(data.toString())
+            Toast.makeText(this, if (added) "Magnet added from link" else INVALID_MAGNET, Toast.LENGTH_SHORT).show()
         } else if (data.scheme == "content" || data.scheme == "file") {
             try {
                 contentResolver.openInputStream(data)?.use { stream ->
-                    val bytes = stream.readBytes()
-                    viewModel.addTorrentFile(bytes)
-                    Toast.makeText(this, "Torrent file added", Toast.LENGTH_SHORT).show()
+                    val bytes = StorageHelper.readTorrentFile(stream)
+                    val added = bytes != null && viewModel.addTorrentFile(bytes)
+                    Toast.makeText(this, if (added) "Torrent file added" else INVALID_TORRENT, Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
                 Toast.makeText(this, "Failed to read torrent: ${e.message}", Toast.LENGTH_SHORT).show()
@@ -150,8 +166,11 @@ fun MainScreen(
     var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
 
     Scaffold(
+        // safeDrawing also keeps content clear of camera cutouts in landscape
+        contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
             TopAppBar(
+                windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
@@ -174,13 +193,17 @@ fun MainScreen(
                                 text = "TorrentPro",
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 18.sp,
-                                color = Color.White
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                             Text(
                                 text = "↓ ${TorrentItem.formatBytes(dlSpeed)}/s   ↑ ${TorrentItem.formatBytes(ulSpeed)}/s",
                                 fontSize = 11.sp,
                                 color = if (dlSpeed > 0) AccentCyan else TextDim,
-                                fontFamily = FontFamily.Monospace
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -229,25 +252,15 @@ fun MainScreen(
                 contentColor = AccentCyan,
                 divider = { HorizontalDivider(color = CardBorder) }
             ) {
-                Tab(
+                MainTab(
+                    label = "Downloading (${torrents.size})",
                     selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                    text = {
-                        Text(
-                            text = "Downloading (${torrents.size})",
-                            fontWeight = if (selectedTab == 0) FontWeight.Bold else FontWeight.Normal
-                        )
-                    }
+                    onClick = { selectedTab = 0 }
                 )
-                Tab(
+                MainTab(
+                    label = "Completed (${completedTorrents.size})",
                     selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
-                    text = {
-                        Text(
-                            text = "Completed (${completedTorrents.size})",
-                            fontWeight = if (selectedTab == 1) FontWeight.Bold else FontWeight.Normal
-                        )
-                    }
+                    onClick = { selectedTab = 1 }
                 )
             }
 
@@ -255,11 +268,7 @@ fun MainScreen(
                 if (torrents.isEmpty()) {
                     EmptyTorrentList(onAddClick = { showAddDialog = true })
                 } else {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
+                    TorrentGrid {
                         items(torrents, key = { it.infoHash }) { item ->
                             DownloadingTorrentCard(
                                 item = item,
@@ -291,11 +300,7 @@ fun MainScreen(
                 if (completedTorrents.isEmpty()) {
                     EmptyCompletedList()
                 } else {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
+                    TorrentGrid {
                         items(completedTorrents, key = { it.infoHash }) { item ->
                             CompletedTorrentCard(
                                 item = item,
@@ -319,11 +324,15 @@ fun MainScreen(
             defaultDir = settings.downloadDirectory,
             onDismiss = { showAddDialog = false },
             onAddMagnet = { magnet, customDir ->
-                viewModel.addMagnet(magnet, customDir)
+                if (!viewModel.addMagnet(magnet, customDir)) {
+                    Toast.makeText(context, INVALID_MAGNET, Toast.LENGTH_SHORT).show()
+                }
                 showAddDialog = false
             },
             onAddTorrentFile = { bytes, customDir ->
-                viewModel.addTorrentFile(bytes, customDir)
+                if (!viewModel.addTorrentFile(bytes, customDir)) {
+                    Toast.makeText(context, INVALID_TORRENT, Toast.LENGTH_SHORT).show()
+                }
                 showAddDialog = false
             }
         )
@@ -342,6 +351,36 @@ fun MainScreen(
     }
 }
 
+@Composable
+private fun MainTab(label: String, selected: Boolean, onClick: () -> Unit) {
+    // Less side padding than the stock text tab, so labels stay on one line on narrow phones
+    Tab(selected = selected, onClick = onClick) {
+        Text(
+            text = label,
+            fontSize = 14.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 14.dp)
+        )
+    }
+}
+
+/** One column on phones, two or more on tablets, foldables and wide landscape screens. */
+@Composable
+private fun TorrentGrid(content: LazyGridScope.() -> Unit) {
+    LazyVerticalGrid(
+        columns = GridCells.Adaptive(minSize = 340.dp),
+        modifier = Modifier.fillMaxSize(),
+        // The extra space at the bottom lets the last card scroll clear of the add button
+        contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 96.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        content = content
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DownloadingTorrentCard(
     item: TorrentItem,
@@ -399,7 +438,7 @@ fun DownloadingTorrentCard(
                 text = "📁 " + if (item.displayDestination.isNotBlank()) item.displayDestination else item.savePath,
                 color = TextDim,
                 fontSize = 11.sp,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
 
@@ -408,9 +447,10 @@ fun DownloadingTorrentCard(
             // State & Percentage
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
+                    modifier = Modifier.weight(1f),
                     text = item.stateString,
                     color = when {
                         item.fileMissing -> AccentRed
@@ -445,7 +485,7 @@ fun DownloadingTorrentCard(
             Spacer(modifier = Modifier.height(8.dp))
 
             // Stats info
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -462,7 +502,7 @@ fun DownloadingTorrentCard(
                 )
             }
 
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -480,22 +520,23 @@ fun DownloadingTorrentCard(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Action Buttons Row
-            Row(
+            // Action buttons wrap onto a second line instead of being squeezed
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.End
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 if (item.fileMissing) {
                     Button(
                         onClick = onRestart,
                         colors = ButtonDefaults.buttonColors(containerColor = AccentYellow, contentColor = Color.Black),
                         shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.height(34.dp)
+                        modifier = Modifier
+                            .align(Alignment.CenterVertically)
+                            .heightIn(min = 36.dp)
                     ) {
                         Text("Restart Download", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
-                    Spacer(modifier = Modifier.width(8.dp))
                 }
 
                 // Play Video Stream Button (If video file is detected)
@@ -508,7 +549,9 @@ fun DownloadingTorrentCard(
                         ),
                         shape = RoundedCornerShape(8.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        modifier = Modifier.height(34.dp)
+                        modifier = Modifier
+                            .align(Alignment.CenterVertically)
+                            .heightIn(min = 36.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Default.PlayArrow,
@@ -518,7 +561,6 @@ fun DownloadingTorrentCard(
                         Spacer(modifier = Modifier.width(4.dp))
                         Text("Stream Video", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
-                    Spacer(modifier = Modifier.width(8.dp))
                 }
 
                 // Pause / Resume Button
@@ -527,7 +569,9 @@ fun DownloadingTorrentCard(
                         onClick = if (item.isPaused) onResume else onPause,
                         shape = RoundedCornerShape(8.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        modifier = Modifier.height(34.dp),
+                        modifier = Modifier
+                            .align(Alignment.CenterVertically)
+                            .heightIn(min = 36.dp),
                         colors = ButtonDefaults.outlinedButtonColors(
                             contentColor = if (item.isPaused) AccentGreen else Color.White
                         )
@@ -540,13 +584,14 @@ fun DownloadingTorrentCard(
                         Spacer(modifier = Modifier.width(4.dp))
                         Text(if (item.isPaused) "Resume" else "Pause", fontSize = 12.sp)
                     }
-                    Spacer(modifier = Modifier.width(8.dp))
                 }
 
                 // Delete Button
                 IconButton(
                     onClick = { showDeleteConfirm = true },
-                    modifier = Modifier.size(34.dp)
+                    modifier = Modifier
+                        .align(Alignment.CenterVertically)
+                        .size(40.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Delete,
@@ -564,7 +609,7 @@ fun DownloadingTorrentCard(
             onDismissRequest = { showDeleteConfirm = false },
             title = { Text("Remove Torrent?") },
             text = {
-                Column {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     Text("Are you sure you want to remove '${item.name}' from the list?")
                     Spacer(modifier = Modifier.height(12.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -638,7 +683,7 @@ fun CompletedTorrentCard(
                 text = "📁 " + if (item.displayDestination.isNotBlank()) item.displayDestination else item.savePath,
                 color = TextDim,
                 fontSize = 11.sp,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
 
@@ -665,7 +710,7 @@ fun CompletedTorrentCard(
                             contentColor = AccentGreen
                         ),
                         shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.height(34.dp)
+                        modifier = Modifier.heightIn(min = 36.dp)
                     ) {
                         Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
@@ -676,7 +721,7 @@ fun CompletedTorrentCard(
 
                 IconButton(
                     onClick = { showDeleteConfirm = true },
-                    modifier = Modifier.size(34.dp)
+                    modifier = Modifier.size(40.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Delete,
@@ -694,7 +739,7 @@ fun CompletedTorrentCard(
             onDismissRequest = { showDeleteConfirm = false },
             title = { Text("Remove from History?") },
             text = {
-                Column {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     Text("Remove '${item.name}' from completed list?")
                     Spacer(modifier = Modifier.height(12.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -726,13 +771,15 @@ fun CompletedTorrentCard(
 
 @Composable
 fun EmptyTorrentList(onAddClick: () -> Unit) {
-    Box(
+    // Scrolls when there is little height, such as a phone in landscape
+    Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(32.dp),
-        contentAlignment = Alignment.Center
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(
                 imageVector = Icons.Default.Download,
                 contentDescription = null,
@@ -760,19 +807,19 @@ fun EmptyTorrentList(onAddClick: () -> Unit) {
             ) {
                 Text("Add Torrent")
             }
-        }
     }
 }
 
 @Composable
 fun EmptyCompletedList() {
-    Box(
+    Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(32.dp),
-        contentAlignment = Alignment.Center
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(
                 imageVector = Icons.Default.CheckCircle,
                 contentDescription = null,
@@ -790,9 +837,9 @@ fun EmptyCompletedList() {
             Text(
                 text = "Finished downloads stop seeding and appear here",
                 color = TextDim,
-                fontSize = 13.sp
+                fontSize = 13.sp,
+                textAlign = TextAlign.Center
             )
-        }
     }
 }
 
@@ -814,8 +861,12 @@ fun AddTorrentDialog(
         if (uri != null) {
             try {
                 context.contentResolver.openInputStream(uri)?.use { stream ->
-                    val bytes = stream.readBytes()
-                    onAddTorrentFile(bytes, chosenDir)
+                    val bytes = StorageHelper.readTorrentFile(stream)
+                    if (bytes != null) {
+                        onAddTorrentFile(bytes, chosenDir)
+                    } else {
+                        Toast.makeText(context, INVALID_TORRENT, Toast.LENGTH_SHORT).show()
+                    }
                 }
             } catch (e: Exception) {
                 Toast.makeText(context, "Error opening file: ${e.message}", Toast.LENGTH_SHORT).show()
@@ -836,7 +887,11 @@ fun AddTorrentDialog(
         onDismissRequest = onDismiss,
         title = { Text("Add Torrent / Magnet", fontWeight = FontWeight.Bold) },
         text = {
-            Column(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+            ) {
                 // Magnet input
                 OutlinedTextField(
                     value = magnetText,
@@ -916,6 +971,26 @@ fun AddTorrentDialog(
             }
         }
     )
+}
+
+/** Two text fields side by side, or stacked when their labels would not fit. */
+@Composable
+private fun FieldPair(
+    first: @Composable (Modifier) -> Unit,
+    second: @Composable (Modifier) -> Unit
+) {
+    val stacked = LocalConfiguration.current.screenWidthDp < 480 * LocalDensity.current.fontScale
+    if (stacked) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            first(Modifier.fillMaxWidth())
+            second(Modifier.fillMaxWidth())
+        }
+    } else {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            first(Modifier.weight(1f))
+            second(Modifier.weight(1f))
+        }
+    }
 }
 
 @Composable
@@ -1047,46 +1122,52 @@ fun SettingsDialog(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                Row(modifier = Modifier.fillMaxWidth()) {
-                    OutlinedTextField(
-                        value = maxDlSpeed,
-                        onValueChange = { maxDlSpeed = it },
-                        label = { Text("Max DL (KB/s, 0=unlimited)") },
-                        modifier = Modifier.weight(1f),
-                        singleLine = true
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    OutlinedTextField(
-                        value = maxUlSpeed,
-                        onValueChange = { maxUlSpeed = it },
-                        label = { Text("Max UL (KB/s)") },
-                        modifier = Modifier.weight(1f),
-                        singleLine = true
-                    )
-                }
+                FieldPair(
+                    first = { fieldModifier ->
+                        OutlinedTextField(
+                            value = maxDlSpeed,
+                            onValueChange = { maxDlSpeed = it },
+                            label = { Text("Max DL (KB/s, 0=unlimited)") },
+                            modifier = fieldModifier,
+                            singleLine = true
+                        )
+                    },
+                    second = { fieldModifier ->
+                        OutlinedTextField(
+                            value = maxUlSpeed,
+                            onValueChange = { maxUlSpeed = it },
+                            label = { Text("Max UL (KB/s)") },
+                            modifier = fieldModifier,
+                            singleLine = true
+                        )
+                    }
+                )
 
                 Spacer(modifier = Modifier.height(12.dp))
 
                 // Connection Limits (Custom text boxes)
-                Row(modifier = Modifier.fillMaxWidth()) {
-                    OutlinedTextField(
-                        value = maxConn,
-                        onValueChange = { maxConn = it.filter { ch -> ch.isDigit() } },
-                        label = { Text("Global Max Conn") },
-                        modifier = Modifier.weight(1f),
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    OutlinedTextField(
-                        value = maxConnPerTorrent,
-                        onValueChange = { maxConnPerTorrent = it.filter { ch -> ch.isDigit() } },
-                        label = { Text("Max Conn/Torrent") },
-                        modifier = Modifier.weight(1f),
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
-                    )
-                }
+                FieldPair(
+                    first = { fieldModifier ->
+                        OutlinedTextField(
+                            value = maxConn,
+                            onValueChange = { maxConn = it.filter { ch -> ch.isDigit() } },
+                            label = { Text("Global Max Conn") },
+                            modifier = fieldModifier,
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                        )
+                    },
+                    second = { fieldModifier ->
+                        OutlinedTextField(
+                            value = maxConnPerTorrent,
+                            onValueChange = { maxConnPerTorrent = it.filter { ch -> ch.isDigit() } },
+                            label = { Text("Max Conn/Torrent") },
+                            modifier = fieldModifier,
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                        )
+                    }
+                )
 
                 Spacer(modifier = Modifier.height(8.dp))
 

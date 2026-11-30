@@ -34,16 +34,20 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
         list.count { !it.isPaused && !it.isFinished }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
-    fun addMagnet(magnetUri: String, destinationPath: String? = null) {
+    /** Returns false when the link could not be added. */
+    fun addMagnet(magnetUri: String, destinationPath: String? = null): Boolean {
         val dest = destinationPath ?: settings.value.downloadDirectory
-        repository.engine.downloadMagnet(magnetUri, dest)
+        repository.engine.downloadMagnet(magnetUri, dest) ?: return false
         TorrentService.start(getApplication())
+        return true
     }
 
-    fun addTorrentFile(bytes: ByteArray, destinationPath: String? = null) {
+    /** Returns false when the bytes are not a usable .torrent file. */
+    fun addTorrentFile(bytes: ByteArray, destinationPath: String? = null): Boolean {
         val dest = destinationPath ?: settings.value.downloadDirectory
-        repository.engine.downloadTorrentFile(bytes, dest)
+        repository.engine.downloadTorrentFile(bytes, dest) ?: return false
         TorrentService.start(getApplication())
+        return true
     }
 
     fun pauseTorrent(infoHash: String) {
@@ -61,7 +65,9 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
 
     fun resumeAll() {
         repository.engine.resumeAll()
-        TorrentService.start(getApplication())
+        if (repository.engine.torrents.value.isNotEmpty()) {
+            TorrentService.start(getApplication())
+        }
     }
 
     fun removeTorrent(infoHash: String, deleteFiles: Boolean) {

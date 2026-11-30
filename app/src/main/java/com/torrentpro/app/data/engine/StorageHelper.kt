@@ -7,7 +7,9 @@ import android.os.Environment
 import android.util.Log
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 
 object StorageHelper {
     private const val TAG = "StorageHelper"
@@ -108,6 +110,41 @@ object StorageHelper {
         } catch (e: Exception) {
             Log.e(TAG, "FileProvider error: ${e.message}, falling back to Uri.fromFile")
             Uri.fromFile(file)
+        }
+    }
+
+    private const val MAX_TORRENT_FILE_BYTES = 20 * 1024 * 1024
+
+    /**
+     * Reads a .torrent file. Returns null when the input is too large to be one, so that
+     * picking a movie by mistake cannot exhaust memory and crash the app.
+     */
+    fun readTorrentFile(input: InputStream): ByteArray? {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+            val read = input.read(buffer)
+            if (read == -1) return out.toByteArray()
+            if (out.size() + read > MAX_TORRENT_FILE_BYTES) return null
+            out.write(buffer, 0, read)
+        }
+    }
+
+    /**
+     * Deletes a torrent's data only when it sits inside [saveDir]. A blank or ".." torrent
+     * name would otherwise delete the whole download folder, or its parent.
+     */
+    fun deleteInside(saveDir: String, name: String) {
+        try {
+            val root = File(saveDir)
+            if (saveDir.isBlank() || !root.isAbsolute) return
+            val rootPath = root.canonicalPath + File.separator
+            val target = File(root, name).canonicalFile
+            if (target.path.startsWith(rootPath) && target.exists()) {
+                target.deleteRecursively()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not delete torrent data: ${e.message}")
         }
     }
 

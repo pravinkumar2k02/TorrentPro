@@ -21,16 +21,20 @@ class TorrentRepository private constructor(private val context: Context) {
     private val _settings = MutableStateFlow(loadSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
+    private var lastSavedActive: String? = null
+
     init {
         engine.updateSettings(_settings.value)
-        loadSavedCompletedTorrents()
-        loadSavedActiveTorrents()
 
         engine.onTorrentFinishedListener = { finishedItem ->
             saveCompletedTorrent(finishedItem)
             removeActiveTorrent(finishedItem.infoHash)
         }
 
+        loadSavedCompletedTorrents()
+        loadSavedActiveTorrents()
+
+        // Set after restoring, so a half-restored list is never written over the saved one
         engine.onActiveTorrentsChangedListener = { activeList ->
             saveActiveTorrents(activeList)
         }
@@ -170,14 +174,7 @@ class TorrentRepository private constructor(private val context: Context) {
                 list.add(item)
             }
 
-            if (list.isNotEmpty()) {
-                val current = engine.completedTorrents.value.toMutableList()
-                for (item in list) {
-                    if (current.none { it.infoHash == item.infoHash }) {
-                        current.add(item)
-                    }
-                }
-            }
+            engine.restoreCompleted(list)
         } catch (_: Exception) {}
     }
 
@@ -198,12 +195,13 @@ class TorrentRepository private constructor(private val context: Context) {
             }
 
             prefs.edit().putString(KEY_COMPLETED_LIST, newArray.toString()).apply()
+            engine.removeCompleted(infoHash)
 
             if (deleteFiles && itemToDelete != null) {
-                val savePath = itemToDelete.optString("savePath")
-                val name = itemToDelete.optString("name")
-                val file = File(savePath, name)
-                if (file.exists()) file.deleteRecursively()
+                StorageHelper.deleteInside(
+                    itemToDelete.optString("savePath"),
+                    itemToDelete.optString("name")
+                )
             }
         } catch (_: Exception) {}
     }
@@ -227,7 +225,12 @@ class TorrentRepository private constructor(private val context: Context) {
                     array.put(obj)
                 }
             }
-            prefs.edit().putString(KEY_ACTIVE_TORRENTS, array.toString()).apply()
+            // Called every second; many queued writes can stall the UI thread, so skip no-ops
+            val json = array.toString()
+            if (json != lastSavedActive) {
+                lastSavedActive = json
+                prefs.edit().putString(KEY_ACTIVE_TORRENTS, json).apply()
+            }
         } catch (_: Exception) {}
     }
 
