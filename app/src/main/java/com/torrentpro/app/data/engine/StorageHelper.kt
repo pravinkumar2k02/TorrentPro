@@ -1,12 +1,12 @@
 package com.torrentpro.app.data.engine
 
 import android.content.Context
-import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.util.Log
 import androidx.core.content.FileProvider
-import androidx.documentfile.provider.DocumentFile
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
@@ -23,86 +23,54 @@ object StorageHelper {
         return dir.absolutePath
     }
 
-    fun getHumanReadablePath(context: Context, pathOrUri: String): String {
-        if (pathOrUri.isBlank()) return "Not selected"
-
-        if (pathOrUri.startsWith("content://")) {
-            return try {
-                val uri = Uri.parse(pathOrUri)
-                val doc = DocumentFile.fromTreeUri(context, uri)
-                val docName = doc?.name
-                val docId = Uri.decode(uri.toString()).substringAfter("document/", "").substringAfter("tree/", "")
-
-                if (docId.contains(":")) {
-                    val split = docId.split(":", limit = 2)
-                    val storageType = if (split[0].equals("primary", ignoreCase = true)) "Internal Storage" else "SD Card (${split[0]})"
-                    val subPath = split.getOrNull(1)?.replace("/", " > ") ?: ""
-                    if (subPath.isNotEmpty()) "$storageType > $subPath" else storageType
-                } else if (!docName.isNullOrBlank()) {
-                    "Folder: $docName"
-                } else {
-                    "Custom Folder"
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Error formatting URI: ${e.message}")
-                "Custom Storage"
-            }
-        }
-
-        // Standard POSIX paths
-        val internalPrefix = "/storage/emulated/0"
+    fun getHumanReadablePath(path: String): String {
+        if (path.isBlank()) return "Not selected"
+        val internalPrefix = Environment.getExternalStorageDirectory().absolutePath
         return when {
-            pathOrUri.startsWith(internalPrefix) -> {
-                val rel = pathOrUri.removePrefix(internalPrefix).trim('/')
-                if (rel.isEmpty()) "Internal Storage" else "Internal Storage > " + rel.replace("/", " > ")
+            path.startsWith(internalPrefix) -> {
+                val rel = path.removePrefix(internalPrefix).trim('/')
+                if (rel.isEmpty()) "Internal storage" else "Internal storage › " + rel.replace("/", " › ")
             }
-            pathOrUri.contains("Android/data/") -> {
-                "App Storage > Downloads"
-            }
-            else -> {
-                pathOrUri.trim('/').replace("/", " > ")
-            }
+            path.startsWith("/storage/") -> "SD card › " + path.removePrefix("/storage/").substringAfter('/', "").replace("/", " › ")
+            else -> path.trim('/').replace("/", " › ")
         }
     }
 
-    fun isWritable(context: Context, pathOrUri: String): Boolean {
-        if (pathOrUri.isBlank()) return false
-
-        if (pathOrUri.startsWith("content://")) {
-            return try {
-                val uri = Uri.parse(pathOrUri)
-                val doc = DocumentFile.fromTreeUri(context, uri)
-                doc != null && doc.exists() && doc.canWrite()
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to check write permission on tree URI: ${e.message}")
-                false
-            }
-        }
-
-        return try {
-            val file = File(pathOrUri)
-            if (!file.exists()) {
-                file.mkdirs()
-            }
-            file.exists() && file.canWrite()
-        } catch (_: Exception) {
-            false
-        }
+    /** The real path of a folder chosen in the folder picker, or null if it has none. */
+    fun resolveTreeUri(uri: Uri): String? = try {
+        FolderPaths.fromTree(
+            uri.authority,
+            DocumentsContract.getTreeDocumentId(uri),
+            Environment.getExternalStorageDirectory().absolutePath,
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath
+        )
+    } catch (e: Exception) {
+        Log.w(TAG, "Could not read the chosen folder: ${e.message}")
+        null
     }
 
-    fun persistTreeUri(context: Context, uri: Uri): Boolean {
-        return try {
-            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            context.contentResolver.takePersistableUriPermission(uri, flags)
-            true
-        } catch (e: SecurityException) {
-            Log.w(TAG, "SecurityException taking persistable permission: ${e.message}")
-            false
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed taking persistable permission: ${e.message}")
-            false
-        }
+    /**
+     * A usable download folder for a saved setting. Version 1 saved `content://` addresses,
+     * which downloads could never be written to; those are converted, or replaced.
+     */
+    fun usableDirectory(saved: String): String = when {
+        saved.isBlank() -> getDefaultDownloadDir()
+        saved.startsWith("content://") -> resolveTreeUri(Uri.parse(saved))?.takeIf { canWriteTo(it) }
+            ?: getDefaultDownloadDir()
+        else -> saved
     }
+
+    /** Tries a real write, because permission checks alone do not tell whether one will work. */
+    fun canWriteTo(path: String): Boolean = try {
+        val dir = File(path)
+        (dir.isDirectory || dir.mkdirs()) && File.createTempFile(".torrentpro", null, dir).delete()
+    } catch (e: Exception) {
+        false
+    }
+
+    /** True when granting "All files access" could make more folders writable. */
+    fun canAskForAllFilesAccess(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()
 
     fun getSharableUri(context: Context, file: File): Uri {
         return try {

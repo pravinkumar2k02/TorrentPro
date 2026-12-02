@@ -1,5 +1,7 @@
 package com.torrentpro.app.data.model
 
+enum class ThemeMode { SYSTEM, LIGHT, DARK }
+
 data class AppSettings(
     val downloadDirectory: String,
     val stopSeedingOnComplete: Boolean = true,
@@ -17,7 +19,8 @@ data class AppSettings(
     val onlyOnWifi: Boolean = false,
     val proxyType: String = "None", // None, SOCKS5, HTTP
     val proxyHost: String = "",
-    val proxyPort: Int = 0
+    val proxyPort: Int = 0,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM
 ) {
     fun validate(): String? {
         if (listenPort !in 1..65535) {

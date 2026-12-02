@@ -1,36 +1,51 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
+}
+
+val localProperties = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.exists()) file.inputStream().use { load(it) }
 }
 
 android {
     namespace = "com.torrentpro.app"
-    compileSdk = 36
+    compileSdk {
+        version = release(37) { minorApiLevel = 1 }
+    }
 
     defaultConfig {
         applicationId = "com.torrentpro.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 5
-        versionName = "1.2.0"
+        versionCode = 6
+        versionName = "2.0.0"
 
         ndk {
             abiFilters.addAll(listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64"))
         }
     }
 
+    signingConfigs {
+        // Updates only install over an existing copy when signed with the same key. Point
+        // signing.* in local.properties at that key; otherwise the local debug key is used.
+        localProperties.getProperty("signing.store")?.let { store ->
+            create("release") {
+                storeFile = file(store)
+                storePassword = localProperties.getProperty("signing.storePassword")
+                keyAlias = localProperties.getProperty("signing.keyAlias")
+                keyPassword = localProperties.getProperty("signing.keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
-            )
-            signingConfig = signingConfigs.getByName("debug")
-        }
-        debug {
-            isMinifyEnabled = false
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
 
@@ -39,16 +54,9 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-        freeCompilerArgs += listOf(
-            "-opt-in=androidx.compose.material3.ExperimentalMaterial3Api",
-            "-opt-in=androidx.media3.common.util.UnstableApi"
-        )
-    }
-
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     packaging {
@@ -57,20 +65,30 @@ android {
             excludes += "/META-INF/DEPENDENCIES"
         }
     }
+
+    // Lets the stream server run in tests on the computer, where android.util.Log does nothing
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
+        optIn.addAll(
+            "androidx.compose.material3.ExperimentalMaterial3Api",
+            "androidx.compose.material3.ExperimentalMaterial3ExpressiveApi"
+        )
+    }
 }
 
 dependencies {
-    implementation(libs.kotlin.stdlib)
-    implementation(libs.coroutines.core)
     implementation(libs.coroutines.android)
-
     implementation(libs.core.ktx)
-    implementation(libs.appcompat)
 
     // Compose
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)
-    implementation(libs.compose.ui.graphics)
     implementation(libs.compose.ui.tooling.preview)
     implementation(libs.compose.material3)
     implementation(libs.compose.material.icons)
@@ -79,20 +97,17 @@ dependencies {
     implementation(libs.lifecycle.viewmodel.compose)
     debugImplementation(libs.compose.ui.tooling)
 
-    // Libtorrent4j
-    val libtorrentVersion = "2.1.0-39"
-    implementation("org.libtorrent4j:libtorrent4j:$libtorrentVersion")
-    implementation("org.libtorrent4j:libtorrent4j-android-arm:$libtorrentVersion")
-    implementation("org.libtorrent4j:libtorrent4j-android-arm64:$libtorrentVersion")
-    implementation("org.libtorrent4j:libtorrent4j-android-x86:$libtorrentVersion")
-    implementation("org.libtorrent4j:libtorrent4j-android-x86_64:$libtorrentVersion")
+    // Torrent engine, with native code for every processor type
+    implementation(libs.libtorrent4j)
+    implementation(libs.libtorrent4j.arm)
+    implementation(libs.libtorrent4j.arm64)
+    implementation(libs.libtorrent4j.intel32)
+    implementation(libs.libtorrent4j.intel64)
 
-    // Media3 / ExoPlayer for video streaming and playback
-    val media3Version = "1.5.0"
-    implementation("androidx.media3:media3-exoplayer:$media3Version")
-    implementation("androidx.media3:media3-ui:$media3Version")
-    implementation("androidx.media3:media3-common:$media3Version")
+    // Video playback
+    implementation(libs.media3.exoplayer)
+    implementation(libs.media3.ui)
+    implementation(libs.media3.common)
 
-    // DocumentFile for SAF directory selection
-    implementation("androidx.documentfile:documentfile:1.0.1")
+    testImplementation(libs.junit)
 }

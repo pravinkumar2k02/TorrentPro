@@ -3,16 +3,17 @@ package com.torrentpro.app.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.torrentpro.app.data.engine.StorageHelper
 import com.torrentpro.app.data.model.AppSettings
 import com.torrentpro.app.data.model.TorrentItem
 import com.torrentpro.app.data.repository.TorrentRepository
 import com.torrentpro.app.service.TorrentService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
-import java.io.File
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class TorrentViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -34,18 +35,23 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
         list.count { !it.isPaused && !it.isFinished }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
+    /** Downloads restored after a restart need the service to keep going in the background. */
+    fun keepRunningDownloadsAlive() {
+        if (torrents.value.any { !it.isPaused && !it.isFinished }) {
+            TorrentService.start(getApplication())
+        }
+    }
+
     /** Returns false when the link could not be added. */
     fun addMagnet(magnetUri: String, destinationPath: String? = null): Boolean {
-        val dest = destinationPath ?: settings.value.downloadDirectory
-        repository.engine.downloadMagnet(magnetUri, dest) ?: return false
+        if (!repository.addMagnet(magnetUri, destinationPath ?: settings.value.downloadDirectory)) return false
         TorrentService.start(getApplication())
         return true
     }
 
     /** Returns false when the bytes are not a usable .torrent file. */
     fun addTorrentFile(bytes: ByteArray, destinationPath: String? = null): Boolean {
-        val dest = destinationPath ?: settings.value.downloadDirectory
-        repository.engine.downloadTorrentFile(bytes, dest) ?: return false
+        if (!repository.addTorrentFile(bytes, destinationPath ?: settings.value.downloadDirectory)) return false
         TorrentService.start(getApplication())
         return true
     }
@@ -71,30 +77,24 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun removeTorrent(infoHash: String, deleteFiles: Boolean) {
-        repository.engine.removeTorrent(infoHash, deleteFiles)
+        repository.removeTorrent(infoHash, deleteFiles)
     }
 
     fun removeCompletedTorrent(infoHash: String, deleteFiles: Boolean) {
         repository.removeCompletedTorrent(infoHash, deleteFiles)
     }
 
-    fun setSequential(infoHash: String, enable: Boolean) {
-        repository.engine.setSequentialDownload(infoHash, enable)
-    }
-
     fun updateSettings(newSettings: AppSettings) {
         repository.updateSettings(newSettings)
     }
 
-    fun testConnection(callback: (Boolean, String) -> Unit) {
-        repository.testConnection(callback)
+    fun networkSummary(onResult: (String) -> Unit) {
+        viewModelScope.launch {
+            onResult(withContext(Dispatchers.IO) { repository.engine.networkSummary() })
+        }
     }
 
     fun getStreamUrl(filePath: String): String {
         return repository.engine.streamServer.getStreamUrl(filePath)
-    }
-
-    fun isFileAvailable(filePath: String?): Boolean {
-        return StorageHelper.checkFileExists(filePath)
     }
 }

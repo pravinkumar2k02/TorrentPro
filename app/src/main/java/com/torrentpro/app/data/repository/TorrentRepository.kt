@@ -2,10 +2,13 @@ package com.torrentpro.app.data.repository
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Log
 import com.torrentpro.app.data.engine.StorageHelper
 import com.torrentpro.app.data.engine.TorrentEngine
 import com.torrentpro.app.data.model.AppSettings
+import com.torrentpro.app.data.model.ThemeMode
 import com.torrentpro.app.data.model.TorrentItem
+import com.torrentpro.app.service.showCompletionNotification
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -16,6 +19,7 @@ import java.io.File
 class TorrentRepository private constructor(private val context: Context) {
 
     private val prefs: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val torrentFileDir = File(context.filesDir, "torrents")
     val engine: TorrentEngine = TorrentEngine(context)
 
     private val _settings = MutableStateFlow(loadSettings())
@@ -29,7 +33,10 @@ class TorrentRepository private constructor(private val context: Context) {
         engine.onTorrentFinishedListener = { finishedItem ->
             saveCompletedTorrent(finishedItem)
             removeActiveTorrent(finishedItem.infoHash)
+            if (_settings.value.autoRemoveOnComplete) torrentFile(finishedItem.infoHash).delete()
         }
+        engine.onMetadataReceived = { infoHash, bytes -> saveTorrentFile(infoHash, bytes) }
+        engine.onCompletionNotification = { showCompletionNotification(context, it) }
 
         loadSavedCompletedTorrents()
         loadSavedActiveTorrents()
@@ -41,47 +48,30 @@ class TorrentRepository private constructor(private val context: Context) {
     }
 
     private fun loadSettings(): AppSettings {
-        val defaultDir = StorageHelper.getDefaultDownloadDir()
-        val dir = prefs.getString(KEY_DOWNLOAD_DIR, defaultDir) ?: defaultDir
-        val stopSeeding = prefs.getBoolean(KEY_STOP_SEEDING, true)
-        val autoRemove = prefs.getBoolean(KEY_AUTO_REMOVE, true)
-        val sequential = prefs.getBoolean(KEY_SEQUENTIAL, true)
-        val listenPort = prefs.getInt(KEY_LISTEN_PORT, 6881)
-        val maxConn = prefs.getInt(KEY_MAX_CONN, 60)
-        val maxConnPerTorrent = prefs.getInt(KEY_MAX_CONN_PER_TORRENT, 25)
-        val maxDl = prefs.getInt(KEY_MAX_DL_SPEED, 0)
-        val maxUl = prefs.getInt(KEY_MAX_UL_SPEED, 50)
-        val dhtNodes = prefs.getString(KEY_DHT_NODES, "router.bittorrent.com:6881,dht.transmissionbt.com:6881,router.utorrent.com:6881,dht.aelitis.com:6881") ?: ""
-        val enableDht = prefs.getBoolean(KEY_ENABLE_DHT, true)
-        val enableLsd = prefs.getBoolean(KEY_ENABLE_LSD, true)
-        val onlyWifi = prefs.getBoolean(KEY_ONLY_WIFI, false)
-        val proxyType = prefs.getString(KEY_PROXY_TYPE, "None") ?: "None"
-        val proxyHost = prefs.getString(KEY_PROXY_HOST, "") ?: ""
-        val proxyPort = prefs.getInt(KEY_PROXY_PORT, 0)
+        val defaults = AppSettings(downloadDirectory = StorageHelper.getDefaultDownloadDir())
+        val savedDir = prefs.getString(KEY_DOWNLOAD_DIR, defaults.downloadDirectory) ?: defaults.downloadDirectory
 
-        return AppSettings(
-            downloadDirectory = dir,
-            stopSeedingOnComplete = stopSeeding,
-            autoRemoveOnComplete = autoRemove,
-            enableSequentialVideo = sequential,
-            listenPort = listenPort,
-            maxConnections = maxConn,
-            maxConnectionsPerTorrent = maxConnPerTorrent,
-            maxDownloadSpeedKbps = maxDl,
-            maxUploadSpeedKbps = maxUl,
-            dhtBootstrapNodes = dhtNodes,
-            enableDht = enableDht,
-            enableLsd = enableLsd,
-            onlyOnWifi = onlyWifi,
-            proxyType = proxyType,
-            proxyHost = proxyHost,
-            proxyPort = proxyPort
+        return defaults.copy(
+            downloadDirectory = StorageHelper.usableDirectory(savedDir),
+            stopSeedingOnComplete = prefs.getBoolean(KEY_STOP_SEEDING, defaults.stopSeedingOnComplete),
+            autoRemoveOnComplete = prefs.getBoolean(KEY_AUTO_REMOVE, defaults.autoRemoveOnComplete),
+            enableSequentialVideo = prefs.getBoolean(KEY_SEQUENTIAL, defaults.enableSequentialVideo),
+            listenPort = prefs.getInt(KEY_LISTEN_PORT, defaults.listenPort),
+            maxConnections = prefs.getInt(KEY_MAX_CONN, defaults.maxConnections),
+            maxConnectionsPerTorrent = prefs.getInt(KEY_MAX_CONN_PER_TORRENT, defaults.maxConnectionsPerTorrent),
+            maxDownloadSpeedKbps = prefs.getInt(KEY_MAX_DL_SPEED, defaults.maxDownloadSpeedKbps),
+            maxUploadSpeedKbps = prefs.getInt(KEY_MAX_UL_SPEED, defaults.maxUploadSpeedKbps),
+            dhtBootstrapNodes = prefs.getString(KEY_DHT_NODES, defaults.dhtBootstrapNodes) ?: defaults.dhtBootstrapNodes,
+            enableDht = prefs.getBoolean(KEY_ENABLE_DHT, defaults.enableDht),
+            enableLsd = prefs.getBoolean(KEY_ENABLE_LSD, defaults.enableLsd),
+            themeMode = ThemeMode.entries.firstOrNull { it.name == prefs.getString(KEY_THEME, null) } ?: defaults.themeMode
         )
     }
 
     fun updateSettings(newSettings: AppSettings) {
+        val old = _settings.value
         _settings.value = newSettings
-        engine.updateSettings(newSettings)
+        if (newSettings.copy(themeMode = old.themeMode) != old) engine.updateSettings(newSettings)
 
         prefs.edit().apply {
             putString(KEY_DOWNLOAD_DIR, newSettings.downloadDirectory)
@@ -96,92 +86,109 @@ class TorrentRepository private constructor(private val context: Context) {
             putString(KEY_DHT_NODES, newSettings.dhtBootstrapNodes)
             putBoolean(KEY_ENABLE_DHT, newSettings.enableDht)
             putBoolean(KEY_ENABLE_LSD, newSettings.enableLsd)
-            putBoolean(KEY_ONLY_WIFI, newSettings.onlyOnWifi)
-            putString(KEY_PROXY_TYPE, newSettings.proxyType)
-            putString(KEY_PROXY_HOST, newSettings.proxyHost)
-            putInt(KEY_PROXY_PORT, newSettings.proxyPort)
+            putString(KEY_THEME, newSettings.themeMode.name)
             apply()
         }
     }
 
-    fun testConnection(callback: (Boolean, String) -> Unit) {
-        engine.testConnection(callback)
+    /** Returns false when the link could not be added. */
+    fun addMagnet(magnetUri: String, destinationPath: String): Boolean =
+        engine.downloadMagnet(magnetUri, destinationPath) != null
+
+    /** Returns false when the bytes are not a usable .torrent file. */
+    fun addTorrentFile(bytes: ByteArray, destinationPath: String): Boolean {
+        val infoHash = engine.downloadTorrentFile(bytes, destinationPath) ?: return false
+        // Kept so the download can be picked up again after the app restarts
+        saveTorrentFile(infoHash, bytes)
+        return true
     }
 
-    fun saveCompletedTorrent(item: TorrentItem) {
+    fun removeTorrent(infoHash: String, deleteFiles: Boolean) {
+        engine.removeTorrent(infoHash, deleteFiles)
+        torrentFile(infoHash).delete()
+    }
+
+    private fun torrentFile(infoHash: String) = File(torrentFileDir, "$infoHash.torrent")
+
+    private fun saveTorrentFile(infoHash: String, bytes: ByteArray) {
         try {
-            val jsonArrayStr = prefs.getString(KEY_COMPLETED_LIST, "[]") ?: "[]"
-            val array = JSONArray(jsonArrayStr)
+            torrentFileDir.mkdirs()
+            torrentFile(infoHash).writeBytes(bytes)
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not keep the torrent file: ${e.message}")
+        }
+    }
 
-            var exists = false
+    private fun saveCompletedTorrent(item: TorrentItem) {
+        try {
+            val array = JSONArray(prefs.getString(KEY_COMPLETED_LIST, "[]") ?: "[]")
+
             for (i in 0 until array.length()) {
-                val obj = array.getJSONObject(i)
-                if (obj.optString("infoHash") == item.infoHash) {
-                    exists = true
-                    break
-                }
+                if (array.getJSONObject(i).optString("infoHash") == item.infoHash) return
             }
 
-            if (!exists) {
-                val obj = JSONObject().apply {
-                    put("id", item.id)
-                    put("infoHash", item.infoHash)
-                    put("name", item.name)
-                    put("totalBytes", item.totalBytes)
-                    put("downloadedBytes", item.totalBytes)
-                    put("savePath", item.savePath)
-                    put("displayDestination", item.displayDestination)
-                    put("isVideo", item.isVideo)
-                    put("videoFilePath", item.videoFilePath ?: "")
-                    put("completedTime", item.completedTime ?: System.currentTimeMillis())
-                }
-                array.put(0, obj)
-                prefs.edit().putString(KEY_COMPLETED_LIST, array.toString()).apply()
+            val obj = JSONObject().apply {
+                put("id", item.id)
+                put("infoHash", item.infoHash)
+                put("name", item.name)
+                put("totalBytes", item.totalBytes)
+                put("downloadedBytes", item.totalBytes)
+                put("savePath", item.savePath)
+                put("displayDestination", item.displayDestination)
+                put("isVideo", item.isVideo)
+                put("videoFilePath", item.videoFilePath ?: "")
+                put("completedTime", item.completedTime ?: System.currentTimeMillis())
             }
-        } catch (_: Exception) {}
+            // Newest first
+            val updated = JSONArray().put(obj)
+            for (i in 0 until array.length()) updated.put(array.getJSONObject(i))
+            prefs.edit().putString(KEY_COMPLETED_LIST, updated.toString()).apply()
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not save the completed list: ${e.message}")
+        }
     }
 
     private fun loadSavedCompletedTorrents() {
         try {
-            val jsonArrayStr = prefs.getString(KEY_COMPLETED_LIST, "[]") ?: "[]"
-            val array = JSONArray(jsonArrayStr)
+            val array = JSONArray(prefs.getString(KEY_COMPLETED_LIST, "[]") ?: "[]")
             val list = mutableListOf<TorrentItem>()
 
             for (i in 0 until array.length()) {
                 val obj = array.getJSONObject(i)
                 val sPath = obj.optString("savePath")
                 val name = obj.getString("name")
-                val file = File(sPath, name)
-                val missing = !file.exists()
+                val missing = !File(sPath, name).exists()
 
-                val item = TorrentItem(
-                    id = obj.getString("id"),
-                    infoHash = obj.getString("infoHash"),
-                    name = name,
-                    totalBytes = obj.optLong("totalBytes"),
-                    downloadedBytes = obj.optLong("downloadedBytes"),
-                    progress = 1.0f,
-                    isFinished = true,
-                    isPaused = true,
-                    savePath = sPath,
-                    displayDestination = obj.optString("displayDestination", StorageHelper.getHumanReadablePath(context, sPath)),
-                    isVideo = obj.optBoolean("isVideo"),
-                    videoFilePath = obj.optString("videoFilePath").ifEmpty { null },
-                    stateString = if (missing) "File moved or deleted externally" else "Completed",
-                    fileMissing = missing,
-                    completedTime = obj.optLong("completedTime")
+                list.add(
+                    TorrentItem(
+                        id = obj.getString("id"),
+                        infoHash = obj.getString("infoHash"),
+                        name = name,
+                        totalBytes = obj.optLong("totalBytes"),
+                        downloadedBytes = obj.optLong("downloadedBytes"),
+                        progress = 1.0f,
+                        isFinished = true,
+                        isPaused = true,
+                        savePath = sPath,
+                        displayDestination = StorageHelper.getHumanReadablePath(sPath),
+                        isVideo = obj.optBoolean("isVideo"),
+                        videoFilePath = obj.optString("videoFilePath").ifEmpty { null },
+                        stateString = if (missing) "File moved or deleted" else "Completed",
+                        fileMissing = missing,
+                        completedTime = obj.optLong("completedTime")
+                    )
                 )
-                list.add(item)
             }
 
             engine.restoreCompleted(list)
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not load the completed list: ${e.message}")
+        }
     }
 
     fun removeCompletedTorrent(infoHash: String, deleteFiles: Boolean = false) {
         try {
-            val jsonArrayStr = prefs.getString(KEY_COMPLETED_LIST, "[]") ?: "[]"
-            val array = JSONArray(jsonArrayStr)
+            val array = JSONArray(prefs.getString(KEY_COMPLETED_LIST, "[]") ?: "[]")
             val newArray = JSONArray()
 
             var itemToDelete: JSONObject? = null
@@ -203,27 +210,34 @@ class TorrentRepository private constructor(private val context: Context) {
                     itemToDelete.optString("name")
                 )
             }
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not remove a completed entry: ${e.message}")
+        }
     }
 
-    fun saveActiveTorrents(list: List<TorrentItem>) {
+    private fun saveActiveTorrents(list: List<TorrentItem>) {
         try {
             val array = JSONArray()
             for (item in list) {
-                if (!item.isFinished) {
-                    val obj = JSONObject().apply {
-                        put("id", item.id)
-                        put("infoHash", item.infoHash)
-                        put("name", item.name)
-                        put("savePath", item.savePath)
-                        put("displayDestination", item.displayDestination)
-                        put("isSequential", item.isSequential)
-                        put("magnetUri", item.magnetUri ?: "")
-                        put("isVideo", item.isVideo)
-                        put("videoFilePath", item.videoFilePath ?: "")
+                if (item.isFinished) continue
+                val obj = JSONObject().apply {
+                    put("infoHash", item.infoHash)
+                    put("name", item.name)
+                    put("savePath", item.savePath)
+                    put("isSequential", item.isSequential)
+                    put("magnetUri", item.magnetUri ?: "")
+                    put("isVideo", item.isVideo)
+                    put("videoFilePath", item.videoFilePath ?: "")
+                    put("totalBytes", item.totalBytes)
+                    put("addedTime", item.addedTime)
+                    put("isPaused", item.isPaused)
+                    // Progress is only kept for paused items; saving it live would write every second
+                    if (item.isPaused) {
+                        put("progress", item.progress.toDouble())
+                        put("downloadedBytes", item.downloadedBytes)
                     }
-                    array.put(obj)
                 }
+                array.put(obj)
             }
             // Called every second; many queued writes can stall the UI thread, so skip no-ops
             val json = array.toString()
@@ -231,13 +245,14 @@ class TorrentRepository private constructor(private val context: Context) {
                 lastSavedActive = json
                 prefs.edit().putString(KEY_ACTIVE_TORRENTS, json).apply()
             }
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not save the download list: ${e.message}")
+        }
     }
 
-    fun removeActiveTorrent(infoHash: String) {
+    private fun removeActiveTorrent(infoHash: String) {
         try {
-            val jsonArrayStr = prefs.getString(KEY_ACTIVE_TORRENTS, "[]") ?: "[]"
-            val array = JSONArray(jsonArrayStr)
+            val array = JSONArray(prefs.getString(KEY_ACTIVE_TORRENTS, "[]") ?: "[]")
             val newArray = JSONArray()
             for (i in 0 until array.length()) {
                 val obj = array.getJSONObject(i)
@@ -246,37 +261,52 @@ class TorrentRepository private constructor(private val context: Context) {
                 }
             }
             prefs.edit().putString(KEY_ACTIVE_TORRENTS, newArray.toString()).apply()
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not update the download list: ${e.message}")
+        }
     }
 
     private fun loadSavedActiveTorrents() {
-        try {
-            val jsonArrayStr = prefs.getString(KEY_ACTIVE_TORRENTS, "[]") ?: "[]"
-            val array = JSONArray(jsonArrayStr)
-            for (i in 0 until array.length()) {
+        val array = try {
+            JSONArray(prefs.getString(KEY_ACTIVE_TORRENTS, "[]") ?: "[]")
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not load the download list: ${e.message}")
+            return
+        }
+        for (i in 0 until array.length()) {
+            // One damaged entry must not stop the others coming back
+            try {
                 val obj = array.getJSONObject(i)
-                val infoHash = obj.optString("infoHash")
-                val magnetUri = obj.optString("magnetUri")
-                val name = obj.optString("name", "Torrent")
-                val savePath = obj.optString("savePath")
-                val displayDestination = obj.optString("displayDestination")
-                val isSequential = obj.optBoolean("isSequential", true)
-
-                if (magnetUri.isNotBlank()) {
-                    engine.restoreActiveMagnet(
+                val infoHash = obj.getString("infoHash").lowercase()
+                val savePath = StorageHelper.usableDirectory(obj.optString("savePath"))
+                val file = torrentFile(infoHash)
+                engine.restore(
+                    TorrentItem(
+                        id = infoHash,
                         infoHash = infoHash,
-                        magnetUri = magnetUri,
-                        name = name,
+                        name = obj.optString("name", "Torrent"),
                         savePath = savePath,
-                        displayDestination = displayDestination,
-                        isSequential = isSequential
-                    )
-                }
+                        displayDestination = StorageHelper.getHumanReadablePath(savePath),
+                        isSequential = obj.optBoolean("isSequential", true),
+                        magnetUri = obj.optString("magnetUri").ifBlank { null },
+                        isVideo = obj.optBoolean("isVideo"),
+                        videoFilePath = obj.optString("videoFilePath").ifBlank { null },
+                        totalBytes = obj.optLong("totalBytes"),
+                        addedTime = obj.optLong("addedTime", System.currentTimeMillis()),
+                        isPaused = obj.optBoolean("isPaused"),
+                        progress = obj.optDouble("progress", 0.0).toFloat(),
+                        downloadedBytes = obj.optLong("downloadedBytes")
+                    ),
+                    if (file.isFile) file.readBytes() else null
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not restore a download: ${e.message}")
             }
-        } catch (_: Exception) {}
+        }
     }
 
     companion object {
+        private const val TAG = "TorrentRepository"
         private const val PREFS_NAME = "torrent_pro_prefs"
         private const val KEY_DOWNLOAD_DIR = "download_dir"
         private const val KEY_STOP_SEEDING = "stop_seeding"
@@ -290,10 +320,7 @@ class TorrentRepository private constructor(private val context: Context) {
         private const val KEY_DHT_NODES = "dht_nodes"
         private const val KEY_ENABLE_DHT = "enable_dht"
         private const val KEY_ENABLE_LSD = "enable_lsd"
-        private const val KEY_ONLY_WIFI = "only_wifi"
-        private const val KEY_PROXY_TYPE = "proxy_type"
-        private const val KEY_PROXY_HOST = "proxy_host"
-        private const val KEY_PROXY_PORT = "proxy_port"
+        private const val KEY_THEME = "theme"
         private const val KEY_COMPLETED_LIST = "completed_list"
         private const val KEY_ACTIVE_TORRENTS = "active_torrents"
 

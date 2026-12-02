@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import com.torrentpro.app.R
 import com.torrentpro.app.TorrentApplication
 import com.torrentpro.app.data.model.TorrentItem
 import com.torrentpro.app.data.repository.TorrentRepository
@@ -38,9 +39,6 @@ class TorrentService : Service() {
 
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TorrentPro::DownloadWakeLock")
-
-        // Saving finished torrents stays with the repository; the service only notifies
-        repository.engine.onCompletionNotification = { showCompletionNotification(it) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -72,8 +70,8 @@ class TorrentService : Service() {
     }
 
     /**
-     * Android 15+ lets a dataSync service run for about 6 hours a day in the background,
-     * then calls this. The service has to stop within seconds or the app crashes.
+     * Called when Android ends a time-limited service. Android 14 and newer run downloads as
+     * "special use", which has no daily limit, but the service must still stop cleanly if told to.
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
         isStopping = true
@@ -113,10 +111,13 @@ class TorrentService : Service() {
     private fun enterForeground(list: List<TorrentItem>): Boolean {
         return try {
             val notification = buildNotification(list)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
+            // Android 15 limits "data sync" services to a few hours a day, which cut downloads short
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
+                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                else -> startForeground(NOTIFICATION_ID, notification)
             }
             isForeground = true
             true
@@ -140,13 +141,16 @@ class TorrentService : Service() {
         val totalUlSpeed = list.sumOf { it.uploadSpeed }
         val activeCount = list.count { !it.isPaused && !it.isFinished }
 
+        val active = list.filter { !it.isPaused && !it.isFinished }
         val title = when {
-            activeCount > 0 -> "Downloading ($activeCount active)"
+            activeCount > 0 -> if (activeCount == 1) "Downloading 1 file" else "Downloading $activeCount files"
             list.isEmpty() -> "TorrentPro"
-            else -> "TorrentPro (Paused)"
+            else -> "Downloads paused"
         }
 
         val contentText = "↓ ${TorrentItem.formatBytes(totalDlSpeed)}/s   ↑ ${TorrentItem.formatBytes(totalUlSpeed)}/s"
+        val totalBytes = active.sumOf { it.totalBytes }
+        val percent = if (totalBytes > 0) (active.sumOf { it.downloadedBytes } * 100 / totalBytes).toInt() else 0
 
         val pauseAllIntent = PendingIntent.getService(
             this, 1,
@@ -161,14 +165,15 @@ class TorrentService : Service() {
         )
 
         return NotificationCompat.Builder(this, TorrentApplication.CHANNEL_DOWNLOADS)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setSmallIcon(R.drawable.ic_stat_torrent)
             .setContentTitle(title)
             .setContentText(contentText)
+            .apply { if (activeCount > 0) setProgress(100, percent.coerceIn(0, 100), totalBytes <= 0) }
             .setContentIntent(openAppIntent(0))
             .setOngoing(activeCount > 0)
             .setOnlyAlertOnce(true)
-            .addAction(android.R.drawable.ic_media_pause, "Pause All", pauseAllIntent)
-            .addAction(android.R.drawable.ic_media_play, "Resume All", resumeAllIntent)
+            .addAction(android.R.drawable.ic_media_pause, "Pause all", pauseAllIntent)
+            .addAction(android.R.drawable.ic_media_play, "Resume all", resumeAllIntent)
             .build()
     }
 
@@ -180,22 +185,10 @@ class TorrentService : Service() {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
 
-    private fun showCompletionNotification(item: TorrentItem) {
-        val notification = NotificationCompat.Builder(this, TorrentApplication.CHANNEL_COMPLETED)
-            .setSmallIcon(android.R.drawable.stat_sys_download_done)
-            .setContentTitle("Download Complete")
-            .setContentText("${item.name} has finished downloading. Seeding stopped.")
-            .setContentIntent(openAppIntent(item.infoHash.hashCode()))
-            .setAutoCancel(true)
-            .build()
-
-        notificationManager().notify(item.infoHash.hashCode(), notification)
-    }
-
     private fun showTimeLimitNotification() {
-        val message = "Android's background time limit was reached. Open TorrentPro and tap Resume to continue."
+        val message = "Android ended the background time limit. Open TorrentPro and tap Resume to continue."
         val notification = NotificationCompat.Builder(this, TorrentApplication.CHANNEL_COMPLETED)
-            .setSmallIcon(android.R.drawable.stat_sys_warning)
+            .setSmallIcon(R.drawable.ic_stat_torrent)
             .setContentTitle("Downloads paused")
             .setContentText(message)
             .setStyle(NotificationCompat.BigTextStyle().bigText(message))
@@ -219,7 +212,6 @@ class TorrentService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
-        repository.engine.onCompletionNotification = null
         releaseWakeLock()
         serviceScope.cancel()
     }

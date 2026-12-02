@@ -3,13 +3,13 @@ package com.torrentpro.app.data.engine
 import android.content.Context
 import android.os.Handler
 import android.os.HandlerThread
-import android.os.Looper
 import android.util.Log
 import com.torrentpro.app.data.model.AppSettings
 import com.torrentpro.app.data.model.TorrentItem
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.libtorrent4j.AddTorrentParams
 import org.libtorrent4j.AlertListener
 import org.libtorrent4j.Priority
 import org.libtorrent4j.SessionManager
@@ -20,22 +20,24 @@ import org.libtorrent4j.TorrentFlags
 import org.libtorrent4j.TorrentHandle
 import org.libtorrent4j.TorrentInfo
 import org.libtorrent4j.TorrentStatus
+import org.libtorrent4j.Vectors
+import org.libtorrent4j.alerts.AddTorrentAlert
 import org.libtorrent4j.alerts.Alert
 import org.libtorrent4j.alerts.AlertType
 import org.libtorrent4j.alerts.MetadataReceivedAlert
 import org.libtorrent4j.alerts.TorrentFinishedAlert
+import org.libtorrent4j.swig.add_torrent_params
+import org.libtorrent4j.swig.libtorrent
 import org.libtorrent4j.swig.session_handle
 import org.libtorrent4j.swig.torrent_flags_t
 import java.io.File
-import java.net.InetSocketAddress
-import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
-class TorrentEngine(private val context: Context) {
+class TorrentEngine(context: Context) {
 
     private val sessionManager = SessionManager()
-    val streamServer = LocalStreamServer(8828)
+    val streamServer = LocalStreamServer(8828, UrlSigner.forApp(context)) { streamSourceFor(it) }
     private val backgroundExecutor = Executors.newSingleThreadExecutor()
 
     private val _torrents = MutableStateFlow<List<TorrentItem>>(emptyList())
@@ -45,11 +47,10 @@ class TorrentEngine(private val context: Context) {
     val completedTorrents: StateFlow<List<TorrentItem>> = _completedTorrents.asStateFlow()
 
     private val torrentItemMap = ConcurrentHashMap<String, TorrentItem>()
-    private val mainHandler = Handler(Looper.getMainLooper())
 
-    // The UI, the libtorrent alert thread and the status loop all touch torrent handles.
-    // Everything that reads or changes a handle or the lists holds this lock, so a torrent
-    // cannot be removed while another thread is still using its native handle.
+    // The UI, the libtorrent alert thread, the status loop and the stream server all touch
+    // torrent handles. Everything that reads or changes a handle or the lists holds this lock,
+    // so a torrent cannot be removed while another thread is still using its native handle.
     private val lock = Any()
 
     // libtorrent calls block until its network thread answers, so poll away from the UI thread.
@@ -59,6 +60,8 @@ class TorrentEngine(private val context: Context) {
     private var appSettings = AppSettings(
         downloadDirectory = StorageHelper.getDefaultDownloadDir()
     )
+
+    private var alertListener: AlertListener? = null
 
     private val loopRunnable = object : Runnable {
         override fun run() {
@@ -75,17 +78,15 @@ class TorrentEngine(private val context: Context) {
     var onCompletionNotification: ((TorrentItem) -> Unit)? = null
     var onActiveTorrentsChangedListener: ((List<TorrentItem>) -> Unit)? = null
 
-    fun ensureStreamServerRunning() {
-        if (!sessionManager.isRunning) {
-            start()
-        } else {
-            streamServer.start()
-        }
-    }
+    /** Called with the .torrent data of a magnet link once peers have supplied it. */
+    var onMetadataReceived: ((infoHash: String, torrentFile: ByteArray) -> Unit)? = null
 
     fun updateSettings(newSettings: AppSettings) = synchronized(lock) {
         this.appSettings = newSettings
         applySettingsPack()
+        if (sessionManager.isRunning) {
+            torrentItemMap.keys.toList().forEach { hash -> safeFindHandle(hash)?.let { applyLimits(it) } }
+        }
     }
 
     fun start(): Unit = synchronized(lock) {
@@ -112,29 +113,33 @@ class TorrentEngine(private val context: Context) {
 
         settings.setDhtBootstrapNodes(appSettings.dhtBootstrapNodes)
 
-        sessionManager.addListener(object : AlertListener {
+        alertListener?.let { sessionManager.removeListener(it) }
+        val listener = object : AlertListener {
             override fun types(): IntArray? = null
 
             override fun alert(alert: Alert<*>) {
-                when (alert.type()) {
-                    AlertType.TORRENT_FINISHED -> {
-                        val finishedAlert = alert as? TorrentFinishedAlert
-                        val handle = finishedAlert?.handle()
-                        if (handle != null && handle.isValid) {
-                            handleTorrentFinished(handle.infoHash().toHex())
+                try {
+                    when (alert.type()) {
+                        AlertType.ADD_TORRENT -> {
+                            val handle = (alert as AddTorrentAlert).handle()
+                            if (handle.isValid) handleAdded(handle.infoHash().toHex())
                         }
-                    }
-                    AlertType.METADATA_RECEIVED -> {
-                        val metaAlert = alert as? MetadataReceivedAlert
-                        val handle = metaAlert?.handle()
-                        if (handle != null) {
-                            handleMetadataReceived(handle)
+                        AlertType.TORRENT_FINISHED -> {
+                            val handle = (alert as TorrentFinishedAlert).handle()
+                            if (handle.isValid) handleTorrentFinished(handle.infoHash().toHex())
                         }
+                        AlertType.METADATA_RECEIVED -> {
+                            handleMetadataReceived((alert as MetadataReceivedAlert).handle())
+                        }
+                        else -> {}
                     }
-                    else -> {}
+                } catch (e: Exception) {
+                    Log.e(TAG, "Alert handling failed", e)
                 }
             }
-        })
+        }
+        alertListener = listener
+        sessionManager.addListener(listener)
 
         sessionManager.start(params)
         streamServer.start()
@@ -142,36 +147,14 @@ class TorrentEngine(private val context: Context) {
         Log.i(TAG, "TorrentEngine started on port ${appSettings.listenPort}")
     }
 
-    fun stop(): Unit = synchronized(lock) {
-        statusHandler.removeCallbacks(loopRunnable)
-        streamServer.stop()
-        if (sessionManager.isRunning) {
-            // Save resume data and flush cache before shutting down
-            for (infoHash in torrentItemMap.keys.toList()) {
-                safeFindHandle(infoHash)?.let { handle ->
-                    try {
-                        handle.saveResumeData(TorrentHandle.FLUSH_DISK_CACHE)
-                    } catch (_: Exception) {}
-                }
-            }
-            sessionManager.stop()
-        }
-        Log.i(TAG, "TorrentEngine stopped")
-    }
-
     private fun applySettingsPack() {
         if (!sessionManager.isRunning) return
         val pack = SettingsPack()
         pack.connectionsLimit(appSettings.maxConnections)
         pack.listenInterfaces("0.0.0.0:${appSettings.listenPort}")
-        if (appSettings.maxDownloadSpeedKbps > 0) {
-            pack.downloadRateLimit(appSettings.maxDownloadSpeedKbps * 1024)
-        } else {
-            pack.downloadRateLimit(0)
-        }
-        if (appSettings.maxUploadSpeedKbps > 0) {
-            pack.uploadRateLimit(appSettings.maxUploadSpeedKbps * 1024)
-        }
+        // 0 means unlimited, and has to be sent to lift an earlier limit
+        pack.downloadRateLimit(appSettings.maxDownloadSpeedKbps.coerceAtLeast(0) * 1024)
+        pack.uploadRateLimit(appSettings.maxUploadSpeedKbps.coerceAtLeast(0) * 1024)
         pack.activeSeeds(if (appSettings.stopSeedingOnComplete) 0 else 2)
         pack.setEnableDht(appSettings.enableDht)
         pack.setEnableLsd(appSettings.enableLsd)
@@ -179,30 +162,39 @@ class TorrentEngine(private val context: Context) {
         sessionManager.applySettings(pack)
     }
 
+    /** A short line about the network for the settings screen. */
+    fun networkSummary(): String = synchronized(lock) {
+        if (!sessionManager.isRunning) return "The engine starts with your first download"
+        val nodes = sessionManager.stats().dhtNodes()
+        if (!appSettings.enableDht) "Running · DHT is off" else "Running · $nodes DHT nodes found"
+    }
+
+    /** Returns the info hash, or null when the link cannot be used. */
     fun downloadMagnet(magnetUri: String, destinationPath: String? = null): String? = synchronized(lock) {
-        if (!sessionManager.isRunning) start()
-        val dest = destinationPath ?: appSettings.downloadDirectory
-        val saveDir = File(dest)
-        if (!saveDir.exists()) saveDir.mkdirs()
-
         try {
-            val flags = torrent_flags_t()
-            sessionManager.download(magnetUri, saveDir, flags)
+            // libtorrent reads hex, base32 and version 2 hashes, in the same form its alerts use
+            val parsed = AddTorrentParams.parseMagnetUri(magnetUri)
+            val infoHash = parsed.infoHashes.best.toHex()
+            if (torrentItemMap.containsKey(infoHash)) {
+                resumeTorrent(infoHash)
+                return infoHash
+            }
+            if (!sessionManager.isRunning) start()
+            val dest = destinationPath ?: appSettings.downloadDirectory
+            val saveDir = File(dest)
+            if (!saveDir.exists()) saveDir.mkdirs()
 
-            val infoHash = extractInfoHashFromMagnet(magnetUri) ?: java.util.UUID.randomUUID().toString().replace("-", "")
-            val displayDest = StorageHelper.getHumanReadablePath(context, dest)
-
-            val item = TorrentItem(
+            torrentItemMap[infoHash] = TorrentItem(
                 id = infoHash,
                 infoHash = infoHash,
-                name = extractNameFromMagnet(magnetUri) ?: "Fetching metadata...",
+                name = parsed.name.ifBlank { UNKNOWN_NAME },
                 savePath = dest,
-                displayDestination = displayDest,
+                displayDestination = StorageHelper.getHumanReadablePath(dest),
                 stateString = "Fetching metadata",
                 isSequential = appSettings.enableSequentialVideo,
                 magnetUri = magnetUri
             )
-            torrentItemMap[infoHash] = item
+            sessionManager.download(magnetUri, saveDir, torrent_flags_t())
             syncLists()
             return infoHash
         } catch (e: Exception) {
@@ -211,85 +203,34 @@ class TorrentEngine(private val context: Context) {
         }
     }
 
-    fun restoreActiveMagnet(
-        infoHash: String,
-        magnetUri: String,
-        name: String,
-        savePath: String,
-        displayDestination: String,
-        isSequential: Boolean
-    ): Unit = synchronized(lock) {
-        if (!sessionManager.isRunning) start()
-        val saveDir = File(savePath)
-        if (!saveDir.exists()) saveDir.mkdirs()
-        // Older versions could save an upper-case hash, which never matched libtorrent's alerts
-        val key = infoHash.lowercase()
-
-        try {
-            val flags = torrent_flags_t()
-            sessionManager.download(magnetUri, saveDir, flags)
-
-            val item = TorrentItem(
-                id = key,
-                infoHash = key,
-                name = name,
-                savePath = savePath,
-                displayDestination = displayDestination,
-                stateString = "Resuming",
-                isSequential = isSequential,
-                magnetUri = magnetUri
-            )
-            torrentItemMap[key] = item
-            syncLists()
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to restore active magnet: $infoHash", e)
-        }
-    }
-
+    /** Returns the info hash, or null when the bytes are not a usable .torrent file. */
     fun downloadTorrentFile(torrentFileBytes: ByteArray, destinationPath: String? = null): String? = synchronized(lock) {
-        if (!sessionManager.isRunning) start()
-        val dest = destinationPath ?: appSettings.downloadDirectory
-        val saveDir = File(dest)
-        if (!saveDir.exists()) saveDir.mkdirs()
-
         try {
             val ti = TorrentInfo(torrentFileBytes)
             val infoHash = ti.infoHash().toHex()
-            sessionManager.download(ti, saveDir)
-
-            val handle = sessionManager.find(ti.infoHash())
-            if (handle != null && appSettings.enableSequentialVideo) {
-                handle.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
+            if (torrentItemMap.containsKey(infoHash)) {
+                resumeTorrent(infoHash)
+                return infoHash
             }
+            if (!sessionManager.isRunning) start()
+            val dest = destinationPath ?: appSettings.downloadDirectory
+            val saveDir = File(dest)
+            if (!saveDir.exists()) saveDir.mkdirs()
 
-            var isVideo = false
-            var videoPath: String? = null
-            val numFiles = ti.numFiles()
-            val files = ti.files()
-            for (i in 0 until numFiles) {
-                val fPath = files.filePath(i)
-                if (TorrentItem.isVideoFile(fPath)) {
-                    isVideo = true
-                    videoPath = File(saveDir, fPath).absolutePath
-                    break
-                }
-            }
-
-            val displayDest = StorageHelper.getHumanReadablePath(context, dest)
-
-            val item = TorrentItem(
+            val videoPath = firstVideo(ti, dest)
+            torrentItemMap[infoHash] = TorrentItem(
                 id = infoHash,
                 infoHash = infoHash,
                 name = ti.name(),
                 totalBytes = ti.totalSize(),
                 savePath = dest,
-                displayDestination = displayDest,
-                isVideo = isVideo,
+                displayDestination = StorageHelper.getHumanReadablePath(dest),
+                isVideo = videoPath != null,
                 videoFilePath = videoPath,
-                isSequential = true,
+                isSequential = appSettings.enableSequentialVideo,
                 stateString = "Downloading"
             )
-            torrentItemMap[infoHash] = item
+            sessionManager.download(ti, saveDir)
             syncLists()
             return infoHash
         } catch (e: Exception) {
@@ -298,76 +239,99 @@ class TorrentEngine(private val context: Context) {
         }
     }
 
-    fun pauseTorrent(infoHash: String): Unit = synchronized(lock) {
-        val handle = safeFindHandle(infoHash)
-        if (handle != null) {
-            try {
-                handle.pause()
-                // Flush disk cache to release active file locks for external file managers
-                handle.saveResumeData(TorrentHandle.FLUSH_DISK_CACHE)
-            } catch (e: Exception) {
-                Log.w(TAG, "Pause failed for $infoHash", e)
+    /** Puts back a download saved before the app closed, paused if it was paused. */
+    fun restore(saved: TorrentItem, torrentFile: ByteArray?): Unit = synchronized(lock) {
+        if (torrentFile == null && saved.magnetUri == null) return
+        try {
+            if (!sessionManager.isRunning) start()
+            val saveDir = File(saved.savePath)
+            if (!saveDir.exists()) saveDir.mkdirs()
+            // Older versions could save an upper-case hash, which never matched libtorrent's alerts
+            // and a made-up ID for base32 links, so the link itself is the better source
+            val key = saved.magnetUri
+                ?.let { runCatching { AddTorrentParams.parseMagnetUri(it).infoHashes.best.toHex() }.getOrNull() }
+                ?: saved.infoHash.lowercase()
+
+            torrentItemMap[key] = saved.copy(
+                id = key,
+                infoHash = key,
+                stateString = if (saved.isPaused) "Paused" else "Resuming"
+            )
+
+            if (torrentFile == null) {
+                sessionManager.download(saved.magnetUri!!, saveDir, torrent_flags_t())
+            } else if (saved.magnetUri != null) {
+                // The magnet link still carries the trackers; the saved file carries the contents
+                val params = AddTorrentParams.parseMagnetUri(saved.magnetUri)
+                params.torrentInfo = TorrentInfo(torrentFile)
+                params.savePath = saveDir.absolutePath
+                sessionManager.swig().async_add_torrent(params.swig())
+            } else {
+                sessionManager.download(TorrentInfo(torrentFile), saveDir)
             }
-        }
-        torrentItemMap[infoHash]?.let {
-            torrentItemMap[infoHash] = it.copy(isPaused = true, stateString = "Paused")
             syncLists()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to restore ${saved.infoHash}", e)
         }
+    }
+
+    fun pauseTorrent(infoHash: String): Unit = synchronized(lock) {
+        val item = torrentItemMap[infoHash] ?: return
+        torrentItemMap[infoHash] = item.copy(isPaused = true, stateString = "Paused", downloadSpeed = 0, uploadSpeed = 0)
+        safeFindHandle(infoHash)?.let { pauseHandle(it) }
+        syncLists()
     }
 
     fun resumeTorrent(infoHash: String): Unit = synchronized(lock) {
-        val item = torrentItemMap[infoHash]
+        val item = torrentItemMap[infoHash] ?: return
         // Verify target directory still exists before resuming
-        if (item != null) {
-            val dir = File(item.savePath)
-            if (!dir.exists()) {
-                dir.mkdirs()
-            }
-        }
-        try {
-            safeFindHandle(infoHash)?.resume()
-        } catch (e: Exception) {
-            Log.w(TAG, "Resume failed for $infoHash", e)
-        }
-        torrentItemMap[infoHash]?.let {
-            torrentItemMap[infoHash] = it.copy(isPaused = false, fileMissing = false, stateString = "Downloading")
-            syncLists()
-        }
+        val dir = File(item.savePath)
+        if (!dir.exists()) dir.mkdirs()
+        torrentItemMap[infoHash] = item.copy(
+            isPaused = false,
+            fileMissing = false,
+            stateString = if (item.isFinished) "Seeding" else "Downloading"
+        )
+        safeFindHandle(infoHash)?.let { resumeHandle(it) }
+        syncLists()
     }
 
     fun pauseAll(): Unit = synchronized(lock) {
-        for (infoHash in torrentItemMap.keys.toList()) {
-            safeFindHandle(infoHash)?.let { handle ->
-                try {
-                    handle.pause()
-                    handle.saveResumeData(TorrentHandle.FLUSH_DISK_CACHE)
-                } catch (e: Exception) {
-                    Log.w(TAG, "Pause failed for $infoHash", e)
-                }
-            }
-        }
-        for ((k, v) in torrentItemMap) {
-            if (!v.isFinished) {
-                torrentItemMap[k] = v.copy(isPaused = true, stateString = "Paused")
-            }
-        }
-        syncLists()
+        torrentItemMap.keys.toList().forEach { pauseTorrent(it) }
     }
 
     fun resumeAll(): Unit = synchronized(lock) {
-        for (infoHash in torrentItemMap.keys.toList()) {
-            try {
-                safeFindHandle(infoHash)?.resume()
-            } catch (e: Exception) {
-                Log.w(TAG, "Resume failed for $infoHash", e)
-            }
+        torrentItemMap.values.filter { !it.isFinished }.forEach { resumeTorrent(it.infoHash) }
+    }
+
+    // Torrents are "auto managed" by default, and libtorrent's queue restarts those by itself,
+    // so a pause only lasts once that flag is cleared.
+    private fun pauseHandle(handle: TorrentHandle) {
+        try {
+            handle.unsetFlags(TorrentFlags.AUTO_MANAGED)
+            handle.pause()
+            // Flush disk cache to release active file locks for external file managers
+            handle.saveResumeData(TorrentHandle.FLUSH_DISK_CACHE)
+        } catch (e: Exception) {
+            Log.w(TAG, "Pause failed", e)
         }
-        for ((k, v) in torrentItemMap) {
-            if (!v.isFinished) {
-                torrentItemMap[k] = v.copy(isPaused = false, fileMissing = false, stateString = "Downloading")
-            }
+    }
+
+    private fun resumeHandle(handle: TorrentHandle) {
+        try {
+            handle.setFlags(TorrentFlags.AUTO_MANAGED)
+            handle.resume()
+        } catch (e: Exception) {
+            Log.w(TAG, "Resume failed", e)
         }
-        syncLists()
+    }
+
+    private fun applyLimits(handle: TorrentHandle) {
+        try {
+            handle.swig().set_max_connections(appSettings.maxConnectionsPerTorrent)
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not set the connection limit", e)
+        }
     }
 
     fun removeTorrent(infoHash: String, deleteFiles: Boolean = false): Unit = synchronized(lock) {
@@ -395,23 +359,6 @@ class TorrentEngine(private val context: Context) {
 
     fun removeCompleted(infoHash: String): Unit = synchronized(lock) {
         _completedTorrents.value = _completedTorrents.value.filterNot { it.infoHash == infoHash }
-    }
-
-    fun setSequentialDownload(infoHash: String, enable: Boolean): Unit = synchronized(lock) {
-        val handle = safeFindHandle(infoHash)
-        if (handle != null) {
-            try {
-                if (enable) {
-                    handle.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
-                } else {
-                    handle.unsetFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
-                }
-            } catch (_: Exception) {}
-        }
-        torrentItemMap[infoHash]?.let {
-            torrentItemMap[infoHash] = it.copy(isSequential = enable)
-            syncLists()
-        }
     }
 
     fun prioritizeForStreaming(infoHash: String) {
@@ -448,38 +395,103 @@ class TorrentEngine(private val context: Context) {
         }
     }
 
+    /** Null when [file] is not part of an unfinished download, so can be read as it is. */
+    private fun streamSourceFor(file: File): StreamSource? = synchronized(lock) {
+        val path = file.absolutePath
+        for ((infoHash, item) in torrentItemMap) {
+            if (item.isFinished) continue
+            val handle = safeFindHandle(infoHash) ?: continue
+            if (!handle.isValid) continue
+            val ti = handle.torrentFile() ?: continue
+            val files = ti.files()
+            for (i in 0 until ti.numFiles()) {
+                if (File(item.savePath, files.filePath(i)).absolutePath == path) {
+                    return TorrentFileSource(infoHash, files.fileOffset(i), files.fileSize(i), ti.pieceLength(), ti.numPieces())
+                }
+            }
+        }
+        null
+    }
+
+    private inner class TorrentFileSource(
+        private val infoHash: String,
+        private val fileOffset: Long,
+        override val totalBytes: Long,
+        private val pieceLength: Int,
+        private val pieceCount: Int
+    ) : StreamSource {
+
+        override fun availableBytes(position: Long, max: Long): Long = synchronized(lock) {
+            // A finished torrent leaves the session, and then the whole file is on disk
+            if (torrentItemMap[infoHash]?.isFinished != false) return max
+            val handle = safeFindHandle(infoHash)?.takeIf { it.isValid } ?: return 0
+            PieceMath.availableBytes(fileOffset, totalBytes, pieceLength, position, max) { handle.havePiece(it) }
+        }
+
+        override fun prioritize(position: Long): Unit = synchronized(lock) {
+            val handle = safeFindHandle(infoHash)?.takeIf { it.isValid } ?: return
+            val first = PieceMath.pieceAt(fileOffset, pieceLength, position)
+            try {
+                for (i in 0 until 8) {
+                    val piece = first + i
+                    if (piece >= pieceCount) break
+                    if (!handle.havePiece(piece)) {
+                        handle.piecePriority(piece, Priority.TOP_PRIORITY)
+                        handle.setPieceDeadline(piece, 1000 + i * 250)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not prioritize pieces", e)
+            }
+        }
+    }
+
+    private fun firstVideo(ti: TorrentInfo, savePath: String): String? {
+        val files = ti.files()
+        for (i in 0 until ti.numFiles()) {
+            val path = files.filePath(i)
+            if (TorrentItem.isVideoFile(path)) return File(savePath, path).absolutePath
+        }
+        return null
+    }
+
+    /** libtorrent adds torrents in the background; settings that need the handle go here. */
+    private fun handleAdded(infoHash: String): Unit = synchronized(lock) {
+        val item = torrentItemMap[infoHash] ?: return
+        val handle = safeFindHandle(infoHash) ?: return
+        applyLimits(handle)
+        if (item.isPaused) pauseHandle(handle)
+        if (item.isVideo && item.isSequential) prioritizeForStreaming(infoHash)
+    }
+
     private fun handleMetadataReceived(handle: TorrentHandle): Unit = synchronized(lock) {
         val ti = handle.torrentFile() ?: return
         val infoHash = handle.infoHash().toHex()
         val existing = torrentItemMap[infoHash] ?: return
 
-        var isVideo = false
-        var videoPath: String? = null
-        val numFiles = ti.numFiles()
-        val files = ti.files()
-        for (i in 0 until numFiles) {
-            val fPath = files.filePath(i)
-            if (TorrentItem.isVideoFile(fPath)) {
-                isVideo = true
-                videoPath = File(existing.savePath, fPath).absolutePath
-                break
-            }
-        }
-
-        if (isVideo && appSettings.enableSequentialVideo) {
-            handle.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
+        val videoPath = firstVideo(ti, existing.savePath)
+        if (videoPath != null && existing.isSequential) {
             prioritizeForStreaming(infoHash)
         }
 
-        val updated = existing.copy(
+        torrentItemMap[infoHash] = existing.copy(
             name = ti.name(),
             totalBytes = ti.totalSize(),
-            isVideo = isVideo,
+            isVideo = videoPath != null,
             videoFilePath = videoPath,
-            stateString = "Downloading"
+            stateString = if (existing.isPaused) "Paused" else "Downloading"
         )
-        torrentItemMap[infoHash] = updated
+        exportTorrentFile(ti)?.let { onMetadataReceived?.invoke(infoHash, it) }
         syncLists()
+    }
+
+    private fun exportTorrentFile(ti: TorrentInfo): ByteArray? = try {
+        val params = add_torrent_params()
+        params.set_ti(ti.swig())
+        Vectors.byte_vector2bytes(libtorrent.write_torrent_file_buf_ex(params))
+    } catch (e: Exception) {
+        Log.w(TAG, "Could not keep the torrent's metadata", e)
+        null
     }
 
     private fun handleTorrentFinished(infoHash: String): Unit = synchronized(lock) {
@@ -489,7 +501,6 @@ class TorrentEngine(private val context: Context) {
         if (existing.isFinished) return
         val handle = safeFindHandle(infoHash) ?: return
         if (!handle.isValid) return
-        Log.i(TAG, "Torrent finished: $infoHash")
 
         val st = handle.status()
         // Guard against false alerts before metadata is fetched or before all bytes are downloaded
@@ -497,25 +508,24 @@ class TorrentEngine(private val context: Context) {
             Log.w(TAG, "Ignoring premature finished alert for $infoHash (wanted=${st.totalWanted()}, done=${st.totalDone()})")
             return
         }
+        Log.i(TAG, "Torrent finished: $infoHash")
 
-        // Stop seeding immediately if configured
-        if (appSettings.stopSeedingOnComplete) {
-            handle.pause()
-            try {
-                handle.setUploadLimit(0)
-                handle.saveResumeData(TorrentHandle.FLUSH_DISK_CACHE)
-            } catch (_: Exception) {}
+        val stopSeeding = appSettings.stopSeedingOnComplete
+        if (stopSeeding) {
+            pauseHandle(handle)
+            runCatching { handle.setUploadLimit(0) }
         }
 
         val finishedItem = existing.copy(
             progress = 1.0f,
-            downloadedBytes = existing.totalBytes,
+            totalBytes = st.totalWanted(),
+            downloadedBytes = st.totalWanted(),
             downloadSpeed = 0,
             uploadSpeed = 0,
             isFinished = true,
-            isPaused = true,
+            isPaused = stopSeeding,
             etaSeconds = 0,
-            stateString = "Completed",
+            stateString = if (stopSeeding) "Completed" else "Seeding",
             completedTime = System.currentTimeMillis()
         )
 
@@ -528,14 +538,13 @@ class TorrentEngine(private val context: Context) {
             torrentItemMap[infoHash] = finishedItem
         }
 
-        val currentCompleted = _completedTorrents.value.toMutableList()
-        if (currentCompleted.none { it.infoHash == infoHash }) {
-            currentCompleted.add(0, finishedItem)
-            _completedTorrents.value = currentCompleted
+        val completed = finishedItem.copy(isPaused = true, stateString = "Completed")
+        if (_completedTorrents.value.none { it.infoHash == infoHash }) {
+            _completedTorrents.value = listOf(completed) + _completedTorrents.value
         }
 
-        onTorrentFinishedListener?.invoke(finishedItem)
-        onCompletionNotification?.invoke(finishedItem)
+        onTorrentFinishedListener?.invoke(completed)
+        onCompletionNotification?.invoke(completed)
         syncLists()
     }
 
@@ -564,73 +573,56 @@ class TorrentEngine(private val context: Context) {
                 continue
             }
 
-            val progress = status.progress()
+            if (existing.isPaused) {
+                val flags = status.flags()
+                if (flags.and_(TorrentFlags.AUTO_MANAGED).non_zero() || !flags.and_(TorrentFlags.PAUSED).non_zero()) {
+                    pauseHandle(handle)
+                }
+            }
+
             val dlSpeed = status.downloadRate().toLong()
             val ulSpeed = status.uploadRate().toLong()
-            val peers = status.numPeers()
-            val seeds = status.numSeeds()
 
             val remainingBytes = maxOf(0L, totalBytes - doneBytes)
             val eta = if (dlSpeed > 0 && remainingBytes > 0) remainingBytes / dlSpeed else -1L
 
             // Check if file was moved or deleted externally while in progress
-            var fileMissing = false
-            if (existing.videoFilePath != null && doneBytes > 1024 * 1024) {
-                val f = File(existing.videoFilePath)
-                if (!f.exists()) {
-                    fileMissing = true
-                }
-            }
+            val fileMissing = existing.videoFilePath != null && doneBytes > 1024 * 1024 &&
+                    !File(existing.videoFilePath).exists()
 
             val stateStr = when {
                 fileMissing -> "Partial file removed externally"
-                existing.isPaused -> "Paused"
+                existing.isPaused -> if (existing.isFinished) "Completed" else "Paused"
                 status.state() == TorrentStatus.State.CHECKING_FILES ||
                         status.state() == TorrentStatus.State.CHECKING_RESUME_DATA -> "Checking files"
                 status.state() == TorrentStatus.State.DOWNLOADING_METADATA -> "Fetching metadata"
                 status.state() == TorrentStatus.State.DOWNLOADING -> "Downloading"
                 status.state() == TorrentStatus.State.FINISHED ||
-                        status.state() == TorrentStatus.State.SEEDING -> {
-                    if (appSettings.stopSeedingOnComplete) "Completed" else "Seeding"
-                }
+                        status.state() == TorrentStatus.State.SEEDING -> "Seeding"
                 else -> "Active"
             }
 
-            var vPath = existing.videoFilePath
-            var isVid = existing.isVideo
-            if (vPath == null) {
-                val ti = handle.torrentFile()
-                if (ti != null) {
-                    val numFiles = ti.numFiles()
-                    val files = ti.files()
-                    for (i in 0 until numFiles) {
-                        val p = files.filePath(i)
-                        if (TorrentItem.isVideoFile(p)) {
-                            isVid = true
-                            vPath = File(existing.savePath, p).absolutePath
-                            break
-                        }
-                    }
-                }
-            }
-
             // Read the metadata once: a second call can return null after the first succeeded
-            val metadataName = if (existing.name == "Fetching metadata...") handle.torrentFile()?.name() else null
+            val metadata = if (existing.videoFilePath == null || existing.name == UNKNOWN_NAME) handle.torrentFile() else null
+            val videoPath = existing.videoFilePath ?: metadata?.let { firstVideo(it, existing.savePath) }
+
+            // A paused torrent is not re-checked, so keep the progress saved before it was paused
+            val keepSaved = existing.isPaused && doneBytes < existing.downloadedBytes
 
             torrentItemMap[infoHash] = existing.copy(
-                name = metadataName ?: existing.name,
-                progress = progress,
-                downloadedBytes = doneBytes,
+                name = if (existing.name == UNKNOWN_NAME) metadata?.name() ?: existing.name else existing.name,
+                progress = if (keepSaved) existing.progress else status.progress(),
+                downloadedBytes = if (keepSaved) existing.downloadedBytes else doneBytes,
                 totalBytes = if (totalBytes > 0) totalBytes else existing.totalBytes,
                 downloadSpeed = if (existing.isPaused) 0 else dlSpeed,
                 uploadSpeed = if (existing.isPaused) 0 else ulSpeed,
-                peers = peers,
-                seeds = seeds,
+                peers = status.numPeers(),
+                seeds = status.numSeeds(),
                 etaSeconds = eta,
                 stateString = stateStr,
                 fileMissing = fileMissing,
-                isVideo = isVid,
-                videoFilePath = vPath
+                isVideo = videoPath != null,
+                videoFilePath = videoPath
             )
             updated = true
         }
@@ -646,62 +638,20 @@ class TorrentEngine(private val context: Context) {
         onActiveTorrentsChangedListener?.invoke(list)
     }
 
-    fun testConnection(callback: (Boolean, String) -> Unit) {
-        backgroundExecutor.execute {
-            try {
-                // Parse first node from bootstrap nodes
-                val firstNode = appSettings.dhtBootstrapNodes.split(",").firstOrNull()?.trim() ?: "router.bittorrent.com:6881"
-                val host = firstNode.substringBefore(":")
-                val port = firstNode.substringAfter(":", "6881").toIntOrNull() ?: 6881
-
-                Socket().use { socket ->
-                    socket.connect(InetSocketAddress(host, port), 4000)
-                }
-                mainHandler.post { callback(true, "Successfully connected to $host:$port") }
-            } catch (e: Exception) {
-                mainHandler.post { callback(false, "Connection check: ${e.localizedMessage ?: "Failed to reach bootstrap node"}") }
-            }
-        }
-    }
-
     private fun safeFindHandle(infoHash: String): TorrentHandle? {
+        if (!sessionManager.isRunning) return null
         if (infoHash.length != 40 || !infoHash.all { it in "0123456789abcdefABCDEF" }) {
             return null
         }
         return try {
-            val hash = Sha1Hash.parseHex(infoHash)
-            sessionManager.find(hash)
+            sessionManager.find(Sha1Hash.parseHex(infoHash))
         } catch (_: Exception) {
             null
         }
     }
 
-    private fun extractInfoHashFromMagnet(magnet: String): String? {
-        val prefix = "xt=urn:btih:"
-        val idx = magnet.indexOf(prefix)
-        if (idx == -1) return null
-        val sub = magnet.substring(idx + prefix.length)
-        val end = sub.indexOf('&')
-        val raw = if (end != -1) sub.substring(0, end) else sub
-        // libtorrent reports hashes in lower case, so the list has to use the same form
-        return if (raw.length == 40 && raw.all { it in "0123456789abcdefABCDEF" }) raw.lowercase() else null
-    }
-
-    private fun extractNameFromMagnet(magnet: String): String? {
-        val prefix = "dn="
-        val idx = magnet.indexOf(prefix)
-        if (idx == -1) return null
-        val sub = magnet.substring(idx + prefix.length)
-        val end = sub.indexOf('&')
-        val raw = if (end != -1) sub.substring(0, end) else sub
-        return try {
-            java.net.URLDecoder.decode(raw, "UTF-8")
-        } catch (_: Exception) {
-            raw
-        }
-    }
-
     companion object {
         private const val TAG = "TorrentEngine"
+        const val UNKNOWN_NAME = "Fetching metadata..."
     }
 }

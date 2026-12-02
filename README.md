@@ -1,8 +1,29 @@
 # TorrentPro — Android BitTorrent Client & Video Streamer
 
-**TorrentPro** is a modern, lightweight, battery-efficient BitTorrent client and streaming video player for Android. Built with **Kotlin**, **Jetpack Compose (Material3)**, **libtorrent4j (Rasterbar libtorrent 2.x)**, and **AndroidX Media3 (ExoPlayer)**.
+**TorrentPro** is a modern, lightweight, battery-efficient BitTorrent client and streaming video player for Android. Built with **Kotlin**, **Jetpack Compose (Material 3 Expressive)**, **libtorrent4j (Rasterbar libtorrent 2.x)**, and **AndroidX Media3 (ExoPlayer)**.
 
 ---
+
+## What's New in v2.0.0
+
+### Security fix: please update
+Versions up to 1.2.0 ran the video streaming server on every network interface and sent any file the app could read to whoever asked. It now accepts connections only from the phone itself, and only for links the app created.
+
+### New design
+- Material 3 Expressive, with colours from your wallpaper (Android 12+) and light and dark themes.
+- Separate **Downloads**, **Completed** and **Settings** screens, with a bottom bar on phones and a side rail on tablets and in landscape.
+- New app icon.
+
+### Fixes and improvements
+- **Choose Folder** works for folders on internal storage and SD cards. Android asks for *All files access* where it needs to.
+- Downloads added from `.torrent` files come back after a restart, and paused downloads stay paused.
+- Pause now switches off the torrent engine's automatic management, which could otherwise restart a paused download.
+- Streaming a video that is still downloading waits for the missing part instead of reading blank data.
+- Android 14 and newer no longer stop background downloads after the daily time limit.
+- An upload limit of 0 now means unlimited, and magnet links with any hash format are tracked.
+
+### Building
+JDK 21 and the Android 37.1 SDK. Optional settings in `local.properties`: `build.root` (build output folder) and `signing.store`, `signing.storePassword`, `signing.keyAlias`, `signing.keyPassword`.
 
 ## What's New in v1.2.0
 

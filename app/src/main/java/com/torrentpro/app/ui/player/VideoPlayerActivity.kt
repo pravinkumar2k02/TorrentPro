@@ -12,7 +12,9 @@ import android.os.Bundle
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.annotation.OptIn
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
@@ -22,17 +24,17 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.OpenInNew
-import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.automirrored.rounded.VolumeMute
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -50,11 +52,17 @@ import androidx.media3.common.TrackGroup
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
+import com.torrentpro.app.data.engine.LocalStreamServer
 import com.torrentpro.app.data.engine.StorageHelper
+import com.torrentpro.app.data.model.ThemeMode
 import com.torrentpro.app.data.repository.TorrentRepository
+import com.torrentpro.app.ui.theme.TorrentProTheme
 import kotlinx.coroutines.delay
 import java.io.File
 import java.util.Locale
@@ -68,6 +76,11 @@ class VideoPlayerActivity : ComponentActivity() {
 
     @OptIn(UnstableApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
+        // The player is always dark, so ask for light system bar icons
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         originalBrightness = window.attributes.screenBrightness
@@ -92,7 +105,7 @@ class VideoPlayerActivity : ComponentActivity() {
         registerNoisyAudioReceiver()
 
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            TorrentProTheme(ThemeMode.DARK) {
                 VideoPlayerScreen(
                     videoTitle = videoTitle,
                     videoUrl = videoUrl,
@@ -227,6 +240,7 @@ class VideoPlayerActivity : ComponentActivity() {
         var currentSpeed by remember { mutableFloatStateOf(1.0f) }
 
         var availableTracks by remember { mutableStateOf<Tracks?>(null) }
+        var volumeDrag by remember { mutableFloatStateOf(0f) }
 
         val player = remember {
             // ExoPlayer buffers on the app's limited Java heap. Without a size cap, high-bitrate
@@ -250,7 +264,12 @@ class VideoPlayerActivity : ComponentActivity() {
                 .setUsage(C.USAGE_MEDIA)
                 .build()
 
+            // The stream server holds a request open until the pieces arrive, so wait longer than it does
+            val httpSource = DefaultHttpDataSource.Factory()
+                .setReadTimeoutMs((LocalStreamServer.MAX_WAIT_MS + 10_000).toInt())
+
             ExoPlayer.Builder(context)
+                .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(context, httpSource)))
                 .setLoadControl(loadControl)
                 .setAudioAttributes(audioAttributes, true) // Handles audio focus automatically
                 .setSeekForwardIncrementMs(10000)
@@ -309,8 +328,9 @@ class VideoPlayerActivity : ComponentActivity() {
             while (true) {
                 if (player.isPlaying) {
                     currentPositionMs = player.currentPosition.coerceAtLeast(0L)
-                    totalDurationMs = player.duration.coerceAtLeast(0L)
                 }
+                // Known from the file's header, often long before enough has downloaded to play
+                if (player.duration > 0) totalDurationMs = player.duration
                 delay(500)
             }
         }
@@ -355,6 +375,7 @@ class VideoPlayerActivity : ComponentActivity() {
                 .pointerInput(Unit) {
                     // Vertical drag for volume (right side) and brightness (left side)
                     detectDragGestures(
+                        onDragStart = { volumeDrag = 0f },
                         onDragEnd = {
                             gestureVolumePercent = null
                             gestureBrightnessPercent = null
@@ -373,8 +394,11 @@ class VideoPlayerActivity : ComponentActivity() {
                             } else {
                                 val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
                                 val currentVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                                val step = if (delta > 0) 1 else if (delta < 0) -1 else 0
+                                // A swipe over the full height covers the full volume range
+                                volumeDrag += delta * maxVol
+                                val step = volumeDrag.toInt()
                                 if (step != 0) {
+                                    volumeDrag -= step
                                     val newVol = (currentVol + step).coerceIn(0, maxVol)
                                     audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, newVol, 0)
                                     gestureVolumePercent = (newVol * 100 / maxVol)
@@ -411,7 +435,7 @@ class VideoPlayerActivity : ComponentActivity() {
                     contentAlignment = Alignment.Center
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(Icons.Default.Replay10, contentDescription = null, tint = Color.White, modifier = Modifier.size(48.dp))
+                        Icon(Icons.Rounded.Replay10, contentDescription = null, tint = Color.White, modifier = Modifier.size(48.dp))
                         Text("-10s", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                     }
                 }
@@ -432,7 +456,7 @@ class VideoPlayerActivity : ComponentActivity() {
                     contentAlignment = Alignment.Center
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(Icons.Default.Forward10, contentDescription = null, tint = Color.White, modifier = Modifier.size(48.dp))
+                        Icon(Icons.Rounded.Forward10, contentDescription = null, tint = Color.White, modifier = Modifier.size(48.dp))
                         Text("+10s", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                     }
                 }
@@ -450,9 +474,9 @@ class VideoPlayerActivity : ComponentActivity() {
                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)
                     ) {
                         Icon(
-                            imageVector = if (vol == 0) Icons.Default.VolumeMute else Icons.Default.VolumeUp,
+                            imageVector = if (vol == 0) Icons.AutoMirrored.Rounded.VolumeMute else Icons.AutoMirrored.Rounded.VolumeUp,
                             contentDescription = null,
-                            tint = Color.Cyan,
+                            tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(28.dp)
                         )
                         Spacer(modifier = Modifier.width(10.dp))
@@ -472,24 +496,24 @@ class VideoPlayerActivity : ComponentActivity() {
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)
                     ) {
-                        Icon(Icons.Default.BrightnessMedium, contentDescription = null, tint = Color(0xFFFFD166), modifier = Modifier.size(28.dp))
+                        Icon(Icons.Rounded.BrightnessMedium, contentDescription = null, tint = Color(0xFFFFD166), modifier = Modifier.size(28.dp))
                         Spacer(modifier = Modifier.width(10.dp))
                         Text("Brightness: $bri%", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                     }
                 }
             }
 
-            // Buffering Indicator
-            if (isBuffering && errorMessage == null) {
+            // Buffering Indicator. With the controls open, the play button shows it instead.
+            if (isBuffering && errorMessage == null && !controlsVisible) {
                 Box(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        CircularProgressIndicator(color = Color.Cyan)
+                        ContainedLoadingIndicator(modifier = Modifier.size(64.dp))
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(
-                            text = "Buffering stream (Downloading pieces)...",
+                            text = "Waiting for the next part of the video…",
                             color = Color.White,
                             style = MaterialTheme.typography.bodyMedium
                         )
@@ -512,7 +536,7 @@ class VideoPlayerActivity : ComponentActivity() {
                             .padding(20.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = Color(0xFFFF5370), modifier = Modifier.size(40.dp))
+                        Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = Color(0xFFFF5370), modifier = Modifier.size(40.dp))
                         Spacer(modifier = Modifier.height(10.dp))
                         Text(
                             text = msg,
@@ -522,15 +546,18 @@ class VideoPlayerActivity : ComponentActivity() {
                         )
                         Spacer(modifier = Modifier.height(16.dp))
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally)) {
-                            Button(onClick = {
-                                errorMessage = null
-                                player.prepare()
-                                player.play()
-                            }) {
+                            Button(
+                                onClick = {
+                                    errorMessage = null
+                                    player.prepare()
+                                    player.play()
+                                },
+                                shapes = ButtonDefaults.shapes()
+                            ) {
                                 Text("Retry")
                             }
-                            OutlinedButton(onClick = onOpenExternal) {
-                                Text("Try VLC / External")
+                            OutlinedButton(onClick = onOpenExternal, shapes = ButtonDefaults.shapes()) {
+                                Text("Open in another app")
                             }
                         }
                     }
@@ -555,7 +582,7 @@ class VideoPlayerActivity : ComponentActivity() {
                     val titleRow: @Composable (Modifier) -> Unit = { rowModifier ->
                         Row(modifier = rowModifier, verticalAlignment = Alignment.CenterVertically) {
                             IconButton(onClick = onBack) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White)
+                                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
                             }
 
                             Text(
@@ -573,22 +600,22 @@ class VideoPlayerActivity : ComponentActivity() {
                     val actionButtons: @Composable () -> Unit = {
                         // Audio Track Selector
                         IconButton(onClick = { showAudioDialog = true }) {
-                            Icon(Icons.Default.Audiotrack, contentDescription = "Audio Tracks", tint = Color.White)
+                            Icon(Icons.Rounded.Audiotrack, contentDescription = "Audio Tracks", tint = Color.White)
                         }
 
                         // Subtitle Selector
                         IconButton(onClick = { showSubtitleDialog = true }) {
-                            Icon(Icons.Default.Subtitles, contentDescription = "Subtitles", tint = Color.White)
+                            Icon(Icons.Rounded.Subtitles, contentDescription = "Subtitles", tint = Color.White)
                         }
 
                         // Playback Speed
                         IconButton(onClick = { showSpeedDialog = true }) {
-                            Icon(Icons.Default.Speed, contentDescription = "Speed", tint = Color.White)
+                            Icon(Icons.Rounded.Speed, contentDescription = "Speed", tint = Color.White)
                         }
 
                         // External Player
                         IconButton(onClick = onOpenExternal) {
-                            Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "External Player", tint = Color.Cyan)
+                            Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "External Player", tint = MaterialTheme.colorScheme.primary)
                         }
                     }
                     val topModifier = Modifier
@@ -626,27 +653,26 @@ class VideoPlayerActivity : ComponentActivity() {
                             },
                             modifier = Modifier.size(52.dp)
                         ) {
-                            Icon(Icons.Default.Replay10, contentDescription = "Rewind 10s", tint = Color.White, modifier = Modifier.size(36.dp))
+                            Icon(Icons.Rounded.Replay10, contentDescription = "Rewind 10s", tint = Color.White, modifier = Modifier.size(36.dp))
                         }
 
-                        Box(
-                            modifier = Modifier
-                                .size(64.dp)
-                                .clip(CircleShape)
-                                .background(Color.Cyan),
-                            contentAlignment = Alignment.Center
+                        FilledIconButton(
+                            onClick = {
+                                if (player.isPlaying) player.pause() else player.play()
+                            },
+                            shapes = IconButtonDefaults.shapes(),
+                            modifier = Modifier.size(80.dp)
                         ) {
-                            IconButton(
-                                onClick = {
-                                    if (player.isPlaying) player.pause() else player.play()
-                                },
-                                modifier = Modifier.size(64.dp)
-                            ) {
+                            if (isBuffering && errorMessage == null) {
+                                LoadingIndicator(
+                                    modifier = Modifier.size(56.dp),
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                            } else {
                                 Icon(
-                                    imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                                     contentDescription = if (isPlaying) "Pause" else "Play",
-                                    tint = Color.Black,
-                                    modifier = Modifier.size(40.dp)
+                                    modifier = Modifier.size(44.dp)
                                 )
                             }
                         }
@@ -659,7 +685,7 @@ class VideoPlayerActivity : ComponentActivity() {
                             },
                             modifier = Modifier.size(52.dp)
                         ) {
-                            Icon(Icons.Default.Forward10, contentDescription = "Forward 10s", tint = Color.White, modifier = Modifier.size(36.dp))
+                            Icon(Icons.Rounded.Forward10, contentDescription = "Forward 10s", tint = Color.White, modifier = Modifier.size(36.dp))
                         }
                     }
 
@@ -684,16 +710,12 @@ class VideoPlayerActivity : ComponentActivity() {
                             },
                             valueRange = 0f..safeDuration,
                             modifier = sliderModifier,
-                            colors = SliderDefaults.colors(
-                                thumbColor = Color.Cyan,
-                                activeTrackColor = Color.Cyan,
-                                inactiveTrackColor = Color.White.copy(alpha = 0.3f)
-                            )
+                            colors = SliderDefaults.colors(inactiveTrackColor = Color.White.copy(alpha = 0.3f))
                         )
                     }
                     val rotateButton: @Composable () -> Unit = {
                         IconButton(onClick = onToggleOrientation, modifier = Modifier.size(40.dp)) {
-                            Icon(Icons.Default.ScreenRotation, contentDescription = "Rotate", tint = Color.White)
+                            Icon(Icons.Rounded.ScreenRotation, contentDescription = "Rotate", tint = Color.White)
                         }
                     }
 
@@ -766,16 +788,16 @@ class VideoPlayerActivity : ComponentActivity() {
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Disable Subtitles (Off)", color = Color(0xFFFF5370))
+                            Text("Turn subtitles off", color = MaterialTheme.colorScheme.error)
                         }
                         HorizontalDivider()
 
                         if (textTracks.isEmpty()) {
-                            Text("No subtitle tracks found in stream", color = Color.Gray, modifier = Modifier.padding(12.dp))
+                            Text("No subtitle tracks found in stream", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(12.dp))
                         } else {
                             textTracks.forEach { (group, trackIndex) ->
                                 val format = group.getFormat(trackIndex)
-                                val lang = format.language?.let { Locale(it).displayLanguage } ?: "Track ${trackIndex + 1}"
+                                val lang = format.language?.let { Locale.forLanguageTag(it).displayLanguage } ?: "Track ${trackIndex + 1}"
                                 val label = format.label ?: lang
                                 TextButton(
                                     onClick = {
@@ -820,11 +842,11 @@ class VideoPlayerActivity : ComponentActivity() {
                 text = {
                     Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                         if (audioTracks.isEmpty()) {
-                            Text("No alternate audio tracks available", color = Color.Gray, modifier = Modifier.padding(12.dp))
+                            Text("No alternate audio tracks available", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(12.dp))
                         } else {
                             audioTracks.forEach { (group, trackIndex) ->
                                 val format = group.getFormat(trackIndex)
-                                val lang = format.language?.let { Locale(it).displayLanguage } ?: "Track ${trackIndex + 1}"
+                                val lang = format.language?.let { Locale.forLanguageTag(it).displayLanguage } ?: "Track ${trackIndex + 1}"
                                 val label = if (!format.label.isNullOrBlank()) "${format.label} ($lang)" else lang
                                 TextButton(
                                     onClick = {
@@ -868,7 +890,7 @@ class VideoPlayerActivity : ComponentActivity() {
                                 Text(
                                     text = "${speed}x" + if (speed == currentSpeed) " (Current)" else "",
                                     fontWeight = if (speed == currentSpeed) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (speed == currentSpeed) Color.Cyan else Color.White
+                                    color = if (speed == currentSpeed) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                                 )
                             }
                         }
