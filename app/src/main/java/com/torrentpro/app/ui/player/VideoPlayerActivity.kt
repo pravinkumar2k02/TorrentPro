@@ -33,6 +33,7 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -57,6 +58,7 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.torrentpro.app.data.engine.LocalStreamServer
 import com.torrentpro.app.data.engine.StorageHelper
@@ -238,6 +240,8 @@ class VideoPlayerActivity : ComponentActivity() {
         var showSubtitleDialog by remember { mutableStateOf(false) }
         var showSpeedDialog by remember { mutableStateOf(false) }
         var currentSpeed by remember { mutableFloatStateOf(1.0f) }
+        var showAspectDialog by remember { mutableStateOf(false) }
+        var aspectMode by rememberSaveable { mutableStateOf(AspectMode.FIT) }
 
         var availableTracks by remember { mutableStateOf<Tracks?>(null) }
         var volumeDrag by remember { mutableFloatStateOf(0f) }
@@ -417,7 +421,11 @@ class VideoPlayerActivity : ComponentActivity() {
                         useController = false // Custom Compose controls used
                     }
                 },
-                modifier = Modifier.fillMaxSize()
+                update = { view -> view.resizeMode = aspectMode.resizeMode },
+                // A fixed ratio shapes the video box itself; the other modes use the whole screen
+                modifier = aspectMode.ratio
+                    ?.let { Modifier.align(Alignment.Center).aspectRatio(it) }
+                    ?: Modifier.fillMaxSize()
             )
 
             // Double Tap Rewind Animation (-10s)
@@ -606,6 +614,11 @@ class VideoPlayerActivity : ComponentActivity() {
                         // Subtitle Selector
                         IconButton(onClick = { showSubtitleDialog = true }) {
                             Icon(Icons.Rounded.Subtitles, contentDescription = "Subtitles", tint = Color.White)
+                        }
+
+                        // Aspect Ratio
+                        IconButton(onClick = { showAspectDialog = true }) {
+                            Icon(Icons.Rounded.AspectRatio, contentDescription = "Aspect Ratio", tint = Color.White)
                         }
 
                         // Playback Speed
@@ -870,6 +883,36 @@ class VideoPlayerActivity : ComponentActivity() {
             )
         }
 
+        // Aspect Ratio Selection Dialog
+        if (showAspectDialog) {
+            AlertDialog(
+                onDismissRequest = { showAspectDialog = false },
+                title = { Text("Aspect Ratio", fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                        AspectMode.entries.forEach { mode ->
+                            TextButton(
+                                onClick = {
+                                    aspectMode = mode
+                                    showAspectDialog = false
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = mode.label + if (mode == aspectMode) " (Current)" else "",
+                                    fontWeight = if (mode == aspectMode) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (mode == aspectMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showAspectDialog = false }) { Text("Close") }
+                }
+            )
+        }
+
         // Playback Speed Selection Dialog
         if (showSpeedDialog) {
             val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
@@ -922,4 +965,15 @@ class VideoPlayerActivity : ComponentActivity() {
         const val EXTRA_INFO_HASH = "extra_info_hash"
         private const val STATE_POSITION = "state_position_ms"
     }
+}
+
+/** How the picture is fitted to the screen. `ratio` is set when the user forces a picture shape. */
+@OptIn(UnstableApi::class)
+private enum class AspectMode(val label: String, val resizeMode: Int, val ratio: Float? = null) {
+    FIT("Fit (original)", AspectRatioFrameLayout.RESIZE_MODE_FIT),
+    CROP("Crop to fill screen", AspectRatioFrameLayout.RESIZE_MODE_ZOOM),
+    STRETCH("Stretch to fill screen", AspectRatioFrameLayout.RESIZE_MODE_FILL),
+    RATIO_16_9("16:9", AspectRatioFrameLayout.RESIZE_MODE_FILL, 16f / 9f),
+    RATIO_4_3("4:3", AspectRatioFrameLayout.RESIZE_MODE_FILL, 4f / 3f),
+    RATIO_21_9("21:9", AspectRatioFrameLayout.RESIZE_MODE_FILL, 21f / 9f)
 }

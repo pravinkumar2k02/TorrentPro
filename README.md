@@ -4,6 +4,11 @@
 
 ---
 
+## What's New in v2.1.0
+
+- **Aspect ratio control** in the video player: Fit (original), Crop to fill screen, Stretch to fill screen, 16:9, 4:3 and 21:9.
+- **Uninstall the old version before installing this one.** v2.1.0 is signed with a new key, so Android will not install it over an earlier version. Uninstalling erases the app's download list and settings; files saved in `Download/TorrentPro` stay on your phone.
+
 ## What's New in v2.0.0
 
 ### Security fix: please update
