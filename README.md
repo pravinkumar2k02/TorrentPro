@@ -6,9 +6,13 @@
 
 ## Update says "App not installed"?
 
-If you have version 2.0.0 or older, **uninstall TorrentPro, then install the latest version.** You only need to do this once. The signing key changed in 2.1.0, and Android does not install an update signed with a different key.
+Versions 2.1.0 and 2.1.1 were signed with the wrong key. If you have one of them, **uninstall TorrentPro, then install the latest version.** You only need to do this once. Uninstalling erases the app's download list and settings; files in `Download/TorrentPro` stay on your phone.
 
-Uninstalling erases the app's download list and settings. Files in `Download/TorrentPro` stay on your phone. Anything saved under `Android/data/com.torrentpro.app` (the default in version 1.0.0) is deleted, so copy it elsewhere first.
+If you have version 2.0.0 or older, just install the latest version over it. Nothing is lost.
+
+## What's New in v2.1.2
+
+- Signed with TorrentPro's original key again, so it installs over 2.0.0 and older.
 
 ## What's New in v2.1.1
 
