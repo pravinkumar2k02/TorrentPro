@@ -4,6 +4,16 @@
 
 ---
 
+## Update says "App not installed"?
+
+If you have version 2.0.0 or older, **uninstall TorrentPro, then install the latest version.** You only need to do this once. The signing key changed in 2.1.0, and Android does not install an update signed with a different key.
+
+Uninstalling erases the app's download list and settings. Files in `Download/TorrentPro` stay on your phone. Anything saved under `Android/data/com.torrentpro.app` (the default in version 1.0.0) is deleted, so copy it elsewhere first.
+
+## What's New in v2.1.1
+
+- Release builds now require a fixed signing key, so a different computer can no longer produce an update that phones refuse to install. No changes to the app's features.
+
 ## What's New in v2.1.0
 
 - **Aspect ratio control** in the video player: Fit (original), Crop to fill screen, Stretch to fill screen, 16:9, 4:3 and 21:9.
@@ -28,7 +38,7 @@ Versions up to 1.2.0 ran the video streaming server on every network interface a
 - An upload limit of 0 now means unlimited, and magnet links with any hash format are tracked.
 
 ### Building
-JDK 21 and the Android 37.1 SDK. Optional settings in `local.properties`: `build.root` (build output folder) and `signing.store`, `signing.storePassword`, `signing.keyAlias`, `signing.keyPassword`.
+JDK 21 and the Android 37.1 SDK. Release builds need the signing key: set `signing.store`, `signing.storePassword`, `signing.keyAlias` and `signing.keyPassword` in `local.properties`. Use the same key for every release. Optional: `build.root` (build output folder).
 
 ## What's New in v1.2.0
 

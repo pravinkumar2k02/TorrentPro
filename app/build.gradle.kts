@@ -21,8 +21,8 @@ android {
         applicationId = "com.torrentpro.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 7
-        versionName = "2.1.0"
+        versionCode = 8
+        versionName = "2.1.1"
 
         ndk {
             abiFilters.addAll(listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64"))
@@ -30,8 +30,8 @@ android {
     }
 
     signingConfigs {
-        // Updates only install over an existing copy when signed with the same key. Point
-        // signing.* in local.properties at that key; otherwise the local debug key is used.
+        // Updates only install over an existing copy when signed with the same key, so release
+        // builds need signing.* in local.properties pointing at that key.
         localProperties.getProperty("signing.store")?.let { store ->
             create("release") {
                 storeFile = file(store)
@@ -45,7 +45,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 
@@ -69,6 +69,18 @@ android {
     // Lets the stream server run in tests on the computer, where android.util.Log does nothing
     testOptions {
         unitTests.isReturnDefaultValues = true
+    }
+}
+
+// Never fall back to the computer's debug key: it differs between computers, and a release signed
+// with a different key fails on phones with "App not installed".
+tasks.matching { it.name == "packageRelease" }.configureEach {
+    val hasKey = localProperties.getProperty("signing.store") != null
+    doFirst {
+        check(hasKey) {
+            "No release signing key. Set signing.store, signing.storePassword, signing.keyAlias " +
+                "and signing.keyPassword in local.properties."
+        }
     }
 }
 
