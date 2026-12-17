@@ -1,6 +1,8 @@
 package com.torrentpro.app.ui
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -30,6 +32,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
@@ -38,6 +41,7 @@ import androidx.compose.material3.ShortNavigationBar
 import androidx.compose.material3.ShortNavigationBarItem
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.WideNavigationRail
 import androidx.compose.material3.WideNavigationRailItem
 import androidx.compose.runtime.Composable
@@ -52,6 +56,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.torrentpro.app.TorrentApplication
 import com.torrentpro.app.data.engine.StorageHelper
 import com.torrentpro.app.data.model.TorrentItem
 import com.torrentpro.app.ui.player.VideoPlayerActivity
@@ -99,12 +104,20 @@ class MainActivity : ComponentActivity() {
                 )
                 onDispose {}
             }
+            val notice by viewModel.recoveryNotice.collectAsStateWithLifecycle()
             TorrentProTheme(settings.themeMode) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     AppRoot(viewModel, onOpenVideoPlayer = ::openPlayer)
                 }
+                notice?.let { RecoveryDialog(it, onDismiss = viewModel::dismissRecoveryNotice) }
             }
         }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // The user left the app on their own, so this run did not die while starting up
+        (application as TorrentApplication).startupGuard.onStartedWell()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -256,6 +269,32 @@ private fun AppRoot(
 }
 
 @Composable
+private fun RecoveryDialog(notice: RecoveryNotice, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("TorrentPro closed unexpectedly") },
+        text = {
+            Text(
+                "Your downloads were put on pause so the app could open. Nothing was deleted. " +
+                    "Tap Resume on a download when you want it to carry on. If the app closes again " +
+                    "while you stream one video, remove that download and add it again."
+            )
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("OK") } },
+        dismissButton = notice.details?.let { details ->
+            {
+                TextButton(onClick = {
+                    val clipboard = context.getSystemService(ClipboardManager::class.java)
+                    clipboard.setPrimaryClip(ClipData.newPlainText("TorrentPro error details", details))
+                    Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
+                }) { Text("Copy error details") }
+            }
+        }
+    )
+}
+
+@Composable
 private fun DestinationIcon(destination: Destination, downloadCount: Int) {
     if (destination == Destination.DOWNLOADS && downloadCount > 0) {
         BadgedBox(badge = { Badge { Text("$downloadCount") } }) {
@@ -295,7 +334,13 @@ private fun DestinationContent(
                     play = { item ->
                         val videoPath = item.videoFilePath
                             ?: File(item.savePath, item.name).takeIf { it.exists() }?.absolutePath
-                        if (videoPath == null) {
+                        if (viewModel.isHeld(item.infoHash)) {
+                            // Only listed after a crash: streaming it now would read blank data
+                            viewModel.resumeTorrent(item.infoHash)
+                            Toast.makeText(
+                                context, "Resuming this download first. Tap Stream again in a moment.", Toast.LENGTH_LONG
+                            ).show()
+                        } else if (videoPath == null) {
                             Toast.makeText(context, "The video is not ready yet", Toast.LENGTH_SHORT).show()
                         } else {
                             onOpenVideoPlayer(viewModel.getStreamUrl(videoPath), item.name, item.infoHash)

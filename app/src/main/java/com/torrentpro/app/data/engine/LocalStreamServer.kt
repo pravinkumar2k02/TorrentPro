@@ -129,8 +129,9 @@ class LocalStreamServer(
             }
         } catch (_: SocketException) {
             // The player closes connections while seeking
-        } catch (e: Exception) {
-            Log.d(TAG, "Stream request ended: ${e.message}")
+        } catch (e: Throwable) {
+            // Also errors such as running out of memory: they end this one request, not the app
+            Log.w(TAG, "Stream request ended: ${e.message}")
         } finally {
             clients.remove(socket)
         }

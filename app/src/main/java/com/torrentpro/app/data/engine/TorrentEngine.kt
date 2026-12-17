@@ -48,6 +48,10 @@ class TorrentEngine(context: Context) {
 
     private val torrentItemMap = ConcurrentHashMap<String, TorrentItem>()
 
+    // Downloads listed after the app died, which libtorrent has not been given yet. Resuming one
+    // hands it over, so whatever went wrong with it cannot stop the app from opening.
+    private val held = ConcurrentHashMap<String, Pair<TorrentItem, ByteArray?>>()
+
     // The UI, the libtorrent alert thread, the status loop and the stream server all touch
     // torrent handles. Everything that reads or changes a handle or the lists holds this lock,
     // so a torrent cannot be removed while another thread is still using its native handle.
@@ -67,7 +71,8 @@ class TorrentEngine(context: Context) {
         override fun run() {
             try {
                 updateTorrentStatuses()
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                // Also errors: one bad status read must not end the loop, or kill the app
                 Log.e(TAG, "Status update failed", e)
             }
             statusHandler.postDelayed(this, 1000)
@@ -93,6 +98,10 @@ class TorrentEngine(context: Context) {
         if (sessionManager.isRunning) return
 
         val params = SessionParams()
+        // Plain file reads and writes instead of memory-mapped files. A mapped file that shrinks or
+        // fails to write on phone storage ends the whole app with a native crash (SIGBUS), and the
+        // video player reads the same file while it downloads.
+        params.setPosixDiskIO()
         val settings = params.settings
 
         // Apply connection and thermal optimization settings
@@ -133,7 +142,7 @@ class TorrentEngine(context: Context) {
                         }
                         else -> {}
                     }
-                } catch (e: Exception) {
+                } catch (e: Throwable) {
                     Log.e(TAG, "Alert handling failed", e)
                 }
             }
@@ -239,6 +248,32 @@ class TorrentEngine(context: Context) {
         }
     }
 
+    // Older versions could save an upper-case hash, which never matched libtorrent's alerts
+    // and a made-up ID for base32 links, so the link itself is the better source
+    private fun keyFor(saved: TorrentItem): String = saved.magnetUri
+        ?.let { runCatching { AddTorrentParams.parseMagnetUri(it).infoHashes.best.toHex() }.getOrNull() }
+        ?: saved.infoHash.lowercase()
+
+    /**
+     * Lists a saved download as paused without handing it to libtorrent, for when the app died
+     * last time. Resume hands it over then, and not before.
+     */
+    fun restoreHeld(saved: TorrentItem, torrentFile: ByteArray?): Unit = synchronized(lock) {
+        if (torrentFile == null && saved.magnetUri == null) return
+        val key = keyFor(saved)
+        held[key] = saved to torrentFile
+        torrentItemMap[key] = saved.copy(
+            id = key,
+            infoHash = key,
+            isPaused = true,
+            stateString = "Paused: the app closed unexpectedly"
+        )
+        syncLists()
+    }
+
+    /** True for a download that is only listed, so streaming it would read blank data. */
+    fun isHeld(infoHash: String): Boolean = held.containsKey(infoHash)
+
     /** Puts back a download saved before the app closed, paused if it was paused. */
     fun restore(saved: TorrentItem, torrentFile: ByteArray?): Unit = synchronized(lock) {
         if (torrentFile == null && saved.magnetUri == null) return
@@ -246,11 +281,7 @@ class TorrentEngine(context: Context) {
             if (!sessionManager.isRunning) start()
             val saveDir = File(saved.savePath)
             if (!saveDir.exists()) saveDir.mkdirs()
-            // Older versions could save an upper-case hash, which never matched libtorrent's alerts
-            // and a made-up ID for base32 links, so the link itself is the better source
-            val key = saved.magnetUri
-                ?.let { runCatching { AddTorrentParams.parseMagnetUri(it).infoHashes.best.toHex() }.getOrNull() }
-                ?: saved.infoHash.lowercase()
+            val key = keyFor(saved)
 
             torrentItemMap[key] = saved.copy(
                 id = key,
@@ -283,6 +314,10 @@ class TorrentEngine(context: Context) {
     }
 
     fun resumeTorrent(infoHash: String): Unit = synchronized(lock) {
+        held.remove(infoHash)?.let { (saved, torrentFile) ->
+            restore(saved.copy(isPaused = false), torrentFile)
+            return
+        }
         val item = torrentItemMap[infoHash] ?: return
         // Verify target directory still exists before resuming
         val dir = File(item.savePath)
@@ -335,6 +370,7 @@ class TorrentEngine(context: Context) {
     }
 
     fun removeTorrent(infoHash: String, deleteFiles: Boolean = false): Unit = synchronized(lock) {
+        held.remove(infoHash)
         val handle = safeFindHandle(infoHash)
         if (handle != null) {
             try {

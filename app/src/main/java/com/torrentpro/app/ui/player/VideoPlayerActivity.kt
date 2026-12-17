@@ -60,6 +60,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.torrentpro.app.TorrentApplication
 import com.torrentpro.app.data.engine.LocalStreamServer
 import com.torrentpro.app.data.engine.StorageHelper
 import com.torrentpro.app.data.model.ThemeMode
@@ -84,6 +85,12 @@ class VideoPlayerActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         super.onCreate(savedInstanceState)
+        // Android brings this screen back after the app died, e.g. in a crash. It would stream the
+        // same download again and crash again, on every launch, so it closes and the list opens.
+        if (savedInstanceState != null && savedInstanceState.getLong(STATE_PROCESS) != PROCESS_TOKEN) {
+            finish()
+            return
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         originalBrightness = window.attributes.screenBrightness
         // Resume where playback was if Android recreates the screen, e.g. when a foldable opens
@@ -162,6 +169,20 @@ class VideoPlayerActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putLong(STATE_POSITION, exoPlayer?.currentPosition ?: lastSavedPositionMs)
+        outState.putLong(STATE_PROCESS, PROCESS_TOKEN)
+    }
+
+    private val startupGuard get() = (application as TorrentApplication).startupGuard
+
+    override fun onStart() {
+        super.onStart()
+        // If the app dies while this is showing, the next start opens in its safe mode
+        if (!isFinishing) startupGuard.onPlayerShown()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        startupGuard.onPlayerHidden()
     }
 
     private fun openInExternalPlayer(url: String) {
@@ -964,6 +985,10 @@ class VideoPlayerActivity : ComponentActivity() {
         const val EXTRA_VIDEO_TITLE = "extra_video_title"
         const val EXTRA_INFO_HASH = "extra_info_hash"
         private const val STATE_POSITION = "state_position_ms"
+        private const val STATE_PROCESS = "state_process"
+
+        /** Differs in every run of the app, so a saved screen from an earlier run can be told apart. */
+        private val PROCESS_TOKEN = System.currentTimeMillis()
     }
 }
 

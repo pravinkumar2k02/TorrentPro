@@ -10,6 +10,18 @@ Versions 2.1.0 and 2.1.1 were signed with the wrong key. If you have one of them
 
 If you have version 2.0.0 or older, just install the latest version over it. Nothing is lost.
 
+## What's New in v2.2.0
+
+### The app no longer gets stuck closing again and again
+Some phones closed TorrentPro while a downloading video was streaming, and it then closed again every time it was opened, because it went straight back to the same download.
+
+- If the app closes unexpectedly while it starts up or while a video is open, the next start **lists your downloads as paused** (nothing is deleted), does not reopen the video, and shows a notice. Tap **Resume** on a download when you want it to carry on. If the notice includes error details, you can copy them.
+- Android bringing the video screen back after a crash no longer streams the same download again.
+- The torrent engine now reads and writes files in the plain way instead of with memory-mapped files, which can end the whole app with a native crash on phone storage.
+- An error while serving the video or updating the list no longer takes the app down.
+
+The exact cause of the reported crash could not be reproduced on an emulator. The first two points make sure the app always opens; the last two remove the most likely causes, but are not a confirmed fix. If the app still closes, the notice after the next start says so, and its error details help.
+
 ## What's New in v2.1.2
 
 - Signed with TorrentPro's original key again, so it installs over 2.0.0 and older.

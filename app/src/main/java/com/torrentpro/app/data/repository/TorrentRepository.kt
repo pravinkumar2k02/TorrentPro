@@ -3,6 +3,7 @@ package com.torrentpro.app.data.repository
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
+import com.torrentpro.app.TorrentApplication
 import com.torrentpro.app.data.engine.StorageHelper
 import com.torrentpro.app.data.engine.TorrentEngine
 import com.torrentpro.app.data.model.AppSettings
@@ -26,6 +27,9 @@ class TorrentRepository private constructor(private val context: Context) {
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
     private var lastSavedActive: String? = null
+
+    /** The app died last time: downloads come back paused, and nothing is handed to the engine yet. */
+    val startedSafely: Boolean = (context as? TorrentApplication)?.startupGuard?.safeStart == true
 
     init {
         engine.updateSettings(_settings.value)
@@ -280,7 +284,8 @@ class TorrentRepository private constructor(private val context: Context) {
                 val infoHash = obj.getString("infoHash").lowercase()
                 val savePath = StorageHelper.usableDirectory(obj.optString("savePath"))
                 val file = torrentFile(infoHash)
-                engine.restore(
+                val restoreOne = if (startedSafely) engine::restoreHeld else engine::restore
+                restoreOne(
                     TorrentItem(
                         id = infoHash,
                         infoHash = infoHash,
